@@ -1,0 +1,50 @@
+name: Android Build
+
+# Compiles the app and publishes the debug APK so anyone can download it
+# straight from a workflow run. Push to main/tags, pull requests, and manual
+# (workflow_dispatch) runs all build; pull requests only check that it compiles
+# (no artifact upload to keep PR runs cheap).
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Also enables the Gradle dependency cache and build cache, so re-runs
+      # only fetch what changed instead of re-downloading the world.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # The checked-in wrapper jar is not executable on a fresh checkout (the
+      # zip loses the +x bit); make it runnable before ./gradlew.
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: YeeMusic-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
