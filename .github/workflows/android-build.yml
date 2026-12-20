@@ -39,8 +39,23 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      # Maven Central throttles cold-cache bursts with HTTP 429; retry a few
+      # times with backoff so a transient rate-limit does not fail the run.
+      # --max-workers caps the parallel request burst that triggers it.
       - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: |
+          set -e
+          for attempt in 1 2 3 4; do
+            echo "== assembleDebug attempt $attempt/4 =="
+            if ./gradlew assembleDebug --no-daemon --stacktrace --max-workers=4; then
+              echo "Build succeeded"
+              exit 0
+            fi
+            echo "Attempt $attempt failed; waiting 20s before retry..."
+            sleep 20
+          done
+          echo "Build failed after 4 attempts"
+          exit 1
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
