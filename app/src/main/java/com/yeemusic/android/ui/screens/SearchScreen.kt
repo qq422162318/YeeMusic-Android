@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.yeemusic.android.api.Song
 import com.yeemusic.android.ui.AppActions
+import com.yeemusic.android.ui.cache.TimedCache
 import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.EmptyView
 import com.yeemusic.android.ui.components.ErrorView
@@ -61,6 +62,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private data class TypeTab(val label: String, val type: Int)
+
+/** Default-search suggestions, cached so the search tab renders them instantly
+ *  on switch and only refetches once they are older than 30 minutes. */
+private val defaultsCache = TimedCache<List<String>>()
 
 private val typeTabs = listOf(
     TypeTab("单曲", 1),
@@ -89,7 +94,7 @@ fun SearchScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var focused by remember { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
-    var defaults by remember { mutableStateOf<List<String>?>(null) }
+    var defaults by remember { mutableStateOf<List<String>?>(defaultsCache.peek()) }
     var state by remember { mutableStateOf<SearchState>(SearchState.Idle) }
     var offset by rememberSaveable { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
@@ -97,9 +102,13 @@ fun SearchScreen(
     val currentId = actions.currentSongId()
 
     LaunchedEffect(Unit) {
-        if (defaults == null) {
+        if (defaultsCache.get() == null) {
             runCatching { actions.musicApi.searchDefault() }
-                .onSuccess { defaults = listOf(it.showKeyword, it.realkeyword).filter { k -> k.isNotBlank() } }
+                .onSuccess { result ->
+                    val keywords = listOf(result.showKeyword, result.realkeyword).filter { k -> k.isNotBlank() }
+                    defaults = keywords
+                    defaultsCache.put(keywords)
+                }
         }
         actions.refreshLiked()
     }

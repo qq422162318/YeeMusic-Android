@@ -52,6 +52,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.yeemusic.android.api.Song
 import com.yeemusic.android.ui.AppActions
+import com.yeemusic.android.ui.cache.TimedCache
 import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.EmptyView
 import com.yeemusic.android.ui.components.ErrorView
@@ -70,21 +71,29 @@ private sealed interface HomeData {
     data class Error(val message: String) : HomeData
 }
 
+/** Survives tab switches so the home tab renders instantly and only refetches
+ *  once the entry is older than 30 minutes. */
+private val homeCache = TimedCache<HomeData.Ok>()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(actions: AppActions, onSearch: () -> Unit) {
-    var data by remember { mutableStateOf<HomeData>(HomeData.Loading) }
+    // Show the last-known content immediately (even if stale); only fall back to
+    // a spinner on the very first load, before anything has been cached.
+    var data by remember { mutableStateOf<HomeData>(homeCache.peek() ?: HomeData.Loading) }
     val scope = rememberCoroutineScope()
     val currentId = actions.currentSongId()
 
     suspend fun fetch() {
         try {
-            data = coroutineScope {
+            val result = coroutineScope {
                 val daily = async { homeSongs { actions.musicApi.dailyRecommend() } }
                 val fm = async { homeSongs { actions.musicApi.personalFm() } }
                 val recent = async { homeSongs { actions.musicApi.recentSongs() } }
                 HomeData.Ok(daily.await(), fm.await(), recent.await())
             }
+            homeCache.put(result)
+            data = result
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -92,7 +101,10 @@ fun HomeScreen(actions: AppActions, onSearch: () -> Unit) {
         }
     }
 
-    LaunchedEffect(Unit) { fetch() }
+    LaunchedEffect(Unit) {
+        // Only hit the network when the cache is missing or older than 30 min.
+        if (homeCache.get() == null) fetch()
+    }
 
     Scaffold(topBar = { HomeTopBar(onSearch) }) { padding ->
         when (val d = data) {

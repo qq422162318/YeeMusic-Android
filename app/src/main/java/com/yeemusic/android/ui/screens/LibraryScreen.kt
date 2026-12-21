@@ -47,12 +47,25 @@ import com.yeemusic.android.api.Playlist
 import com.yeemusic.android.api.Song
 import com.yeemusic.android.api.User
 import com.yeemusic.android.ui.AppActions
+import com.yeemusic.android.ui.cache.TimedCache
 import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.SongRow
 import com.yeemusic.android.ui.components.currentSongId
 import com.yeemusic.android.ui.components.dotted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+/** Snapshot of the library tab, cached so it renders instantly on tab switch
+ *  and is only refetched once it is older than 30 minutes. */
+private data class LibraryData(
+    val user: User?,
+    val liked: List<Song>?,
+    val recent: List<Song>?,
+    val created: List<Playlist>?,
+    val subscribed: List<Playlist>?,
+)
+
+private val libraryCache = TimedCache<LibraryData>()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -66,11 +79,12 @@ fun LibraryScreen(
     onProfile: () -> Unit,
     onLogin: () -> Unit,
 ) {
-    var user by remember { mutableStateOf<User?>(null) }
-    var liked by remember { mutableStateOf<List<Song>?>(null) }
-    var recent by remember { mutableStateOf<List<Song>?>(null) }
-    var created by remember { mutableStateOf<List<Playlist>?>(null) }
-    var subscribed by remember { mutableStateOf<List<Playlist>?>(null) }
+    val cached = libraryCache.peek()
+    var user by remember { mutableStateOf<User?>(cached?.user) }
+    var liked by remember { mutableStateOf<List<Song>?>(cached?.liked) }
+    var recent by remember { mutableStateOf<List<Song>?>(cached?.recent) }
+    var created by remember { mutableStateOf<List<Playlist>?>(cached?.created) }
+    var subscribed by remember { mutableStateOf<List<Playlist>?>(cached?.subscribed) }
     val scope = rememberCoroutineScope()
     val currentId = actions.currentSongId()
 
@@ -83,19 +97,22 @@ fun LibraryScreen(
                 recent = runCatching { actions.musicApi.recentSongs() }.getOrDefault(emptyList())
                 created = emptyList()
                 subscribed = emptyList()
+                libraryCache.put(LibraryData(user, liked, recent, created, subscribed))
                 return@launch
             }
             user = runCatching { actions.musicApi.userDetail(uid) }.getOrNull()
             liked = runCatching { actions.musicApi.likedSongs(uid) }.getOrDefault(emptyList())
             recent = runCatching { actions.musicApi.recentSongs() }.getOrDefault(emptyList())
             created = runCatching { actions.musicApi.userPlaylists(uid) }.getOrDefault(emptyList())
+            libraryCache.put(LibraryData(user, liked, recent, created, subscribed))
             actions.refreshLiked()
         }
     }
 
     LaunchedEffect(Unit) {
         actions.refreshLiked()
-        load()
+        // Only refetch once the cached entry is missing or older than 30 min.
+        if (libraryCache.get() == null) load()
     }
 
     Scaffold(

@@ -51,10 +51,22 @@ import com.yeemusic.android.api.Playlist
 import com.yeemusic.android.api.User
 import com.yeemusic.android.api.UserSubCountResp
 import com.yeemusic.android.ui.AppActions
+import com.yeemusic.android.ui.cache.TimedCache
 import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.compactCount
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+/** Cached profile-tab data so it renders instantly on tab switch and is only
+ *  refetched once it is older than 30 minutes. */
+private data class ProfileData(
+    val user: User?,
+    val playlists: List<Playlist>,
+    val subCount: UserSubCountResp?,
+    val likedCount: Long,
+)
+
+private val profileCache = TimedCache<ProfileData>()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,11 +80,12 @@ fun ProfileScreen(
     val colors = MaterialTheme.colorScheme
     val loggedIn by actions.settings.loggedIn.collectAsState(initial = false)
 
-    var user by remember { mutableStateOf<User?>(null) }
-    var playlists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
-    var subCount by remember { mutableStateOf<UserSubCountResp?>(null) }
-    var likedCount by remember { mutableLongStateOf(0L) }
-    var loading by remember { mutableStateOf(true) }
+    val cached = profileCache.peek()
+    var user by remember { mutableStateOf<User?>(cached?.user) }
+    var playlists by remember { mutableStateOf<List<Playlist>>(cached?.playlists ?: emptyList()) }
+    var subCount by remember { mutableStateOf<UserSubCountResp?>(cached?.subCount) }
+    var likedCount by remember { mutableLongStateOf(cached?.likedCount ?: 0L) }
+    var loading by remember { mutableStateOf(cached == null) }
     var error by remember { mutableStateOf<String?>(null) }
     var createSheet by remember { mutableStateOf(false) }
     var editSheet by remember { mutableStateOf(false) }
@@ -87,6 +100,7 @@ fun ProfileScreen(
                 playlists = emptyList()
                 subCount = null
                 likedCount = 0L
+                profileCache.put(ProfileData(user, playlists, subCount, likedCount))
                 loading = false
                 return@launch
             }
@@ -94,12 +108,13 @@ fun ProfileScreen(
             playlists = runCatching { actions.musicApi.userPlaylists(uid) }.getOrDefault(emptyList())
             subCount = runCatching { actions.musicApi.userSubCount(uid) }.getOrNull()
             likedCount = runCatching { actions.musicApi.likedSongIds(uid).size.toLong() }.getOrDefault(0L)
+            profileCache.put(ProfileData(user, playlists, subCount, likedCount))
             actions.refreshLiked()
             loading = false
         }
     }
 
-    LaunchedEffect(Unit) { load() }
+    LaunchedEffect(Unit) { if (profileCache.get() == null) load() }
 
     Scaffold(
         topBar = {
