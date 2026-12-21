@@ -1,7 +1,10 @@
 package com.yeemusic.android.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -81,12 +85,48 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
     val uploadStates = remember { mutableStateMapOf<Long, UploadState>() }
     val uploadJobs = remember { mutableStateMapOf<Long, Job>() }
 
+    // The user-bound download folder (SAF tree uri), or null for the app-private
+    // default. Mirrors actions.downloads.hasBoundFolder so the header can label
+    // where new downloads will land.
+    var boundDir by remember { mutableStateOf<String?>(null) }
+
+    // SAF folder picker. Persisting read+write on the tree lets downloads land
+    // in the chosen folder across reboots without any storage permission.
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        val uriString = treeUri.toString()
+        actions.downloads.setBoundFolder(uriString)
+        boundDir = uriString
+        scope.launch {
+            actions.settings.setDownloadDirUri(uriString)
+            load()
+        }
+    }
+
+    /** Reverts to the app-private default download folder. */
+    fun unbindFolder() {
+        actions.downloads.setBoundFolder(null)
+        boundDir = null
+        scope.launch {
+            actions.settings.setDownloadDirUri(null)
+            load()
+        }
+    }
+
     /** Pushes one downloaded track into the NetEase cloud drive. */
     fun pushToCloud(track: DownloadedTrack) {
         if (uploadJobs.containsKey(track.songId)) return
         val upload = CloudDrive.Upload(
-            uri = Uri.fromFile(track.file),
-            name = track.file.name,
+            uri = track.uri,
+            name = track.name,
             sizeBytes = track.sizeBytes,
         )
         uploadStates[track.songId] = UploadState.Hashing(upload)
@@ -103,7 +143,7 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
                 is UploadState.Done -> {
                     Toast.makeText(
                         context,
-                        "已上传「${track.file.name}」到网盘",
+                        "已上传「${track.name}」到网盘",
                         Toast.LENGTH_SHORT,
                     ).show()
                     scope.launch {
@@ -133,6 +173,7 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
         error = null
         scope.launch {
             try {
+                boundDir = actions.settings.getDownloadDirUri()
                 val list = actions.downloads.list()
                 tracks = list
                 used = list.sumOf { it.sizeBytes }
@@ -174,7 +215,7 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
                 val list = tracks.orEmpty()
                 val playableSongs = list.map { track ->
                     (songs[track.songId] ?: Song(id = track.songId, name = "本地文件 ${track.songId}"))
-                        .copy(path = track.file.absolutePath)
+                        .copy(path = track.playableUri)
                 }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize().padding(padding),
@@ -205,6 +246,40 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
                                     }
                                 }
                                 Spacer(Modifier.height(8.dp))
+                                // Manual download-folder binding (SAF). Picking a
+                                // folder persists read+write, so downloads land in
+                                // it across reboots with no storage permission.
+                                val folderLabel = boundDir?.let { Uri.parse(it).lastPathSegment ?: it }
+                                    ?.removePrefix("primary:")?.removePrefix("raw:")
+                                    ?: "应用私有目录（默认）"
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        Icons.Filled.FolderOpen,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            "下载保存到",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            folderLabel,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    TextButton(onClick = { folderPicker.launch(null) }) { Text("绑定文件夹") }
+                                    if (boundDir != null) {
+                                        TextButton(onClick = { unbindFolder() }) { Text("恢复默认") }
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
                                 Row {
                                     TextButton(
                                         onClick = { pushAllToCloud() },

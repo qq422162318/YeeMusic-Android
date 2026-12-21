@@ -187,6 +187,24 @@ class SettingsStore(context: Context) {
         dataStore.edit { it[KEY_LOCAL_URIS] = uris }
     }
 
+    // -- downloads ---------------------------------------------------------
+
+    /**
+     * The SAF tree URI of the folder the user manually bound for downloads, or
+     * null when the app-private default (filesDir/downloads) is used. Read/write
+     * permission is taken at pick time so downloads survive reboots.
+     */
+    val downloadDirUri: Flow<String?> = dataStore.data.map { it[KEY_DOWNLOAD_DIR] }
+
+    suspend fun getDownloadDirUri(): String? = dataStore.data.first()[KEY_DOWNLOAD_DIR]
+
+    suspend fun setDownloadDirUri(uri: String?) {
+        dataStore.edit {
+            if (uri == null) it.remove(KEY_DOWNLOAD_DIR)
+            else it[KEY_DOWNLOAD_DIR] = uri
+        }
+    }
+
     // -- misc --------------------------------------------------------------
 
     val firstLaunch: Flow<Boolean> = dataStore.data.map { !it.contains(KEY_HAS_RUN) }
@@ -214,6 +232,7 @@ class SettingsStore(context: Context) {
         private val KEY_LOGIN_STATUS = intPreferencesKey("login_status")
         private val KEY_RECENT_IDS = stringSetPreferencesKey("recent_played_ids")
         private val KEY_LOCAL_URIS = stringSetPreferencesKey("local_music_uris")
+        private val KEY_DOWNLOAD_DIR = stringPreferencesKey("download_dir")
         private val KEY_HAS_RUN = booleanPreferencesKey("has_run")
     }
 }

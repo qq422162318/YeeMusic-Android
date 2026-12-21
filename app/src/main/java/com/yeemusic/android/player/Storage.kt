@@ -1,15 +1,18 @@
 package com.yeemusic.android.player
 
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
 import com.yeemusic.android.api.MusicApi
 import com.yeemusic.android.api.SongUrlData
 import com.yeemusic.android.settings.SettingsStore
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -25,11 +28,19 @@ internal fun Context.musicCacheDirectory(): File {
 }
 
 /**
- * Downloads songs to app-private storage. No storage permission is needed for
- * that, which is why downloads live under filesDir rather than Downloads/.
+ * Downloads songs to app-private storage by default, or into a user-bound folder
+ * when one is picked via the SAF folder picker.
  *
- * Files are named `<songId>.<ext>` so they are trivially locatable when the
- * user plays the song again.
+ * Two backends live behind the same surface:
+ *  - default: app-private [context.filesDir]/downloads, plain [java.io.File] I/O,
+ *    no permission needed;
+ *  - bound: a SAF tree uri the user chose (Storage Access Framework). Files are
+ *    written through [DocumentsContract]/[android.content.ContentResolver], so
+ *    no storage permission is required either. Read/write access is persisted
+ *    at pick time.
+ *
+ * Files are named `<songId>.<ext>` in both backends so they are trivially
+ * locatable when the user plays the song again.
  */
 class DownloadManager(
     private val context: Context,
@@ -37,7 +48,11 @@ class DownloadManager(
     private val settings: SettingsStore,
 ) {
 
-    private val dir: File = context.filesDir.resolve("downloads").apply { mkdirs() }
+    private val internalDir: File = context.filesDir.resolve("downloads").apply { mkdirs() }
+
+    /** Cached bound-tree uri; null = use [internalDir]. Kept in sync with the
+     *  settings pref via [loadBoundFolder]/[setBoundFolder]. */
+    @Volatile private var boundTreeUri: Uri? = null
 
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -46,30 +61,72 @@ class DownloadManager(
 
     data class DownloadedTrack(
         val songId: Long,
-        val file: File,
+        /** Readable/playable uri: file:// for internal storage, content:// for a
+         *  bound tree. Passed straight to CloudDrive and to the player. */
+        val uri: Uri,
+        val name: String,
+        val sizeBytes: Long,
         val ext: String,
     ) {
-        val sizeBytes: Long get() = file.length()
-        val playableUri: String get() = file.toURI().toString()
+        /** String handed to the player's setDataSource(context, Uri.parse(...)).
+         *  Internal files stay an absolute path (unchanged behaviour); bound
+         *  files are the content:// uri. */
+        val playableUri: String
+            get() = if (uri.scheme == "file") (uri.path ?: uri.toString()) else uri.toString()
     }
+
+    val hasBoundFolder: Boolean get() = boundTreeUri != null
+
+    /** Re-read the bound folder from settings (e.g. after a reboot). */
+    suspend fun loadBoundFolder() {
+        boundTreeUri = settings.getDownloadDirUri()?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+    }
+
+    /** Update the cached bound folder from a picker result. */
+    fun setBoundFolder(uriString: String?) {
+        boundTreeUri = uriString?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+    }
+
+    // -- list --------------------------------------------------------------
 
     /** All downloaded tracks still present on disk, newest first. */
     suspend fun list(): List<DownloadedTrack> = withContext(Dispatchers.IO) {
-        dir.listFiles()
+        loadBoundFolder()
+        val tree = boundTreeUri
+        if (tree != null) listTree(tree)
+        else internalDir.listFiles()
             ?.filter { it.isFile && it.extension.isNotBlank() && !it.name.endsWith(".tmp") }
             ?.mapNotNull { file ->
                 val id = file.nameWithoutExtension.toLongOrNull() ?: return@mapNotNull null
-                DownloadedTrack(id, file, file.extension)
+                DownloadedTrack(id, Uri.fromFile(file), file.name, file.length(), file.extension)
             }
-            ?.sortedByDescending { it.file.lastModified() }
+            ?.sortedByDescending { it.uri.path?.let(::File)?.lastModified() ?: 0L }
             ?: emptyList()
     }
 
-    fun hasFile(songId: Long): Boolean =
-        dir.listFiles()?.any { it.isFile && it.nameWithoutExtension == songId.toString() && it.length() > 0 } == true
+    fun hasFile(songId: Long): Boolean {
+        val tree = boundTreeUri
+        if (tree != null) {
+            return listTreeDocuments(tree).any { (uri, name) ->
+                trackId(name) == songId && docSize(uri) > 0
+            }
+        }
+        return internalDir.listFiles()?.any { it.isFile && it.nameWithoutExtension == songId.toString() && it.length() > 0 } == true
+    }
 
-    fun findFile(songId: Long): File? =
-        dir.listFiles()?.firstOrNull { it.isFile && it.nameWithoutExtension == songId.toString() && it.length() > 0 }
+    fun find(songId: Long): DownloadedTrack? {
+        val tree = boundTreeUri
+        if (tree != null) {
+            return listTreeDocuments(tree)
+                .firstOrNull { (uri, name) -> trackId(name) == songId && docSize(uri) > 0 }
+                ?.let { (uri, name) -> DownloadedTrack(songId, uri, name, docSize(uri), name.substringAfterLast('.')) }
+        }
+        return internalDir.listFiles()
+            ?.firstOrNull { it.isFile && it.nameWithoutExtension == songId.toString() && it.length() > 0 }
+            ?.let { DownloadedTrack(songId, Uri.fromFile(it), it.name, it.length(), it.extension) }
+    }
+
+    // -- download ----------------------------------------------------------
 
     /**
      * Downloads [songId] to disk. Fails for VIP/lost songs whose URL the
@@ -77,6 +134,7 @@ class DownloadManager(
      */
     suspend fun download(songId: Long, level: String? = null): DownloadedTrack =
         withContext(Dispatchers.IO) {
+            loadBoundFolder()
             val quality = level ?: settings.getQuality()
             // Same escalation the player uses: unlocked request first, then the
             // 解锁 mirror, and only then a lower bitrate. A 试听 fragment is
@@ -91,53 +149,79 @@ class DownloadManager(
                 ?: throw IOException("无法获取下载地址（可能是 VIP 或版权受限歌曲）")
 
             val ext = data.type?.takeIf { it.isNotBlank() } ?: "mp3"
-            val target = File(dir, "$songId.$ext")
-            if (target.exists() && target.length() > 0) {
-                return@withContext DownloadedTrack(songId, target, ext)
-            }
-
-            val tmp = File(dir, "$songId.$ext.tmp")
-            try {
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "YeeMusic-Android/1.0")
-                    .get()
-                    .build()
-
-                http.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IOException("下载失败：HTTP ${response.code}")
-                    }
-                    val body: ResponseBody = response.body ?: throw IOException("下载失败：空响应")
-                    body.byteStream().use { input ->
-                        tmp.outputStream().use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            var n = input.read(buf)
-                            while (n != -1) {
-                                output.write(buf, 0, n)
-                                n = input.read(buf)
-                            }
-                        }
-                    }
-                }
-
-                if (tmp.length() == 0L) throw IOException("下载结果为空文件")
-                if (!tmp.renameTo(target)) {
-                    tmp.copyTo(target, overwrite = true)
-                    tmp.delete()
-                }
-                DownloadedTrack(songId, target, ext)
-            } catch (e: Exception) {
-                tmp.delete()
-                throw IOException("下载失败：${e.message}", e)
-            }
+            val tree = boundTreeUri
+            if (tree != null) downloadToTree(tree, songId, url, ext)
+            else downloadToFile(songId, url, ext)
         }
 
-    fun delete(track: DownloadedTrack): Boolean = track.file.delete()
+    private fun downloadToFile(songId: Long, url: String, ext: String): DownloadedTrack {
+        val target = File(internalDir, "$songId.$ext")
+        if (target.exists() && target.length() > 0) {
+            return DownloadedTrack(songId, Uri.fromFile(target), target.name, target.length(), ext)
+        }
+
+        val tmp = File(internalDir, "$songId.$ext.tmp")
+        try {
+            streamHttp(url) { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (tmp.length() == 0L) throw IOException("下载结果为空文件")
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            return DownloadedTrack(songId, Uri.fromFile(target), target.name, target.length(), ext)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw IOException("下载失败：${e.message}", e)
+        }
+    }
+
+    private fun downloadToTree(tree: Uri, songId: Long, url: String, ext: String): DownloadedTrack {
+        val resolver = context.contentResolver
+        val root = treeRoot(tree)
+        val finalName = "$songId.$ext"
+        // Idempotent like the File path: reuse an existing, non-empty copy.
+        val existing = findDoc(tree, finalName)
+        if (existing != null && docSize(existing) > 0) {
+            return DownloadedTrack(songId, existing, finalName, docSize(existing), ext)
+        }
+
+        var doc: Uri? = null
+        try {
+            val created = DocumentsContract.createDocument(resolver, root, "audio/*", "$finalName.tmp")
+                ?: throw IOException("无法创建文件")
+            doc = created
+            val out = resolver.openOutputStream(created, "w")
+                ?: throw IOException("无法写入文件")
+            streamHttp(url) { input -> out.use { o -> input.copyTo(o) } }
+            val tmpSize = docSize(created)
+            if (tmpSize == 0L) throw IOException("下载结果为空文件")
+            // Rename into place when the provider supports it; otherwise keep the
+            // temp name (still playable, just not the canonical name).
+            val renamed = runCatching { DocumentsContract.renameDocument(resolver, created, finalName) }.getOrNull()
+            val finalDoc = renamed ?: created
+            return DownloadedTrack(songId, finalDoc, finalName, docSize(finalDoc), ext)
+        } catch (e: Exception) {
+            runCatching { doc?.let { DocumentsContract.deleteDocument(resolver, it) } }
+            throw IOException("下载失败：${e.message}", e)
+        }
+    }
+
+    // -- delete / trim -----------------------------------------------------
+
+    fun delete(track: DownloadedTrack): Boolean = deleteUri(track.uri)
+
+    private fun deleteUri(uri: Uri): Boolean =
+        if (uri.scheme == "file") (uri.path?.let(::File))?.delete() ?: false
+        else runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
 
     /** Size of downloaded songs in bytes. */
     suspend fun downloadSize(): Long = withContext(Dispatchers.IO) {
-        dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        loadBoundFolder()
+        val tree = boundTreeUri
+        if (tree != null) listTreeDocuments(tree).sumOf { (uri, _) -> docSize(uri) }
+        else internalDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
     /** Size of the streaming cache in bytes. */
@@ -146,7 +230,17 @@ class DownloadManager(
     }
 
     suspend fun clearDownloads() {
-        withContext(Dispatchers.IO) { dir.listFiles()?.forEach { it.delete() } }
+        withContext(Dispatchers.IO) {
+            loadBoundFolder()
+            val tree = boundTreeUri
+            if (tree != null) {
+                listTreeDocuments(tree).forEach { (uri, _) ->
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+            } else {
+                internalDir.listFiles()?.forEach { it.delete() }
+            }
+        }
     }
 
     /**
@@ -158,16 +252,109 @@ class DownloadManager(
             val limitMb = settings.cacheLimitMb.first()
             if (limitMb <= 0) return@withContext
             val limitBytes = limitMb * 1024L * 1024L
-            val files = dir.listFiles()
-                ?.filter { it.isFile && !it.name.endsWith(".tmp") }
-                ?.sortedBy { it.lastModified() }
-                ?: return@withContext
-            var total = files.sumOf { it.length() }
-            for (file in files) {
-                if (total <= limitBytes) break
-                total -= file.length()
-                file.delete()
+            loadBoundFolder()
+            val tree = boundTreeUri
+            if (tree != null) {
+                val docs = listTreeDocuments(tree).sortedBy { (uri, _) -> docLastModified(uri) }
+                var total = docs.sumOf { (uri, _) -> docSize(uri) }
+                for ((uri, _) in docs) {
+                    if (total <= limitBytes) break
+                    total -= docSize(uri)
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+            } else {
+                val files = internalDir.listFiles()
+                    ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                    ?.sortedBy { it.lastModified() }
+                    ?: return@withContext
+                var total = files.sumOf { it.length() }
+                for (file in files) {
+                    if (total <= limitBytes) break
+                    total -= file.length()
+                    file.delete()
+                }
             }
         }
     }
+
+    // -- http --------------------------------------------------------------
+
+    private fun streamHttp(url: String, write: (InputStream) -> Unit) {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "YeeMusic-Android/1.0")
+            .get()
+            .build()
+        http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("下载失败：HTTP ${response.code}")
+            }
+            val body: ResponseBody = response.body ?: throw IOException("下载失败：空响应")
+            body.byteStream().use { input -> write(input) }
+        }
+    }
+
+    // -- SAF tree helpers ----------------------------------------------------
+
+    private fun treeRoot(tree: Uri): Uri =
+        DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+
+    private fun trackId(name: String): Long? = name.substringBeforeLast('.').toLongOrNull()
+
+    private fun listTreeDocuments(tree: Uri): List<Pair<Uri, String>> {
+        val resolver = context.contentResolver
+        val treeId = DocumentsContract.getTreeDocumentId(tree)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val result = mutableListOf<Pair<Uri, String>>()
+        resolver.query(
+            DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeId),
+            projection,
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                if (mimeIdx >= 0 && cursor.getString(mimeIdx) == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                val id: String? = if (idIdx >= 0) cursor.getString(idIdx) else null
+                val name: String? = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                if (id == null || name == null || name.endsWith(".tmp")) continue
+                result.add(DocumentsContract.buildDocumentUriUsingTree(tree, id) to name)
+            }
+        }
+        return result
+    }
+
+    private fun listTree(tree: Uri): List<DownloadedTrack> =
+        listTreeDocuments(tree)
+            .mapNotNull { (uri, name) ->
+                val id = trackId(name) ?: return@mapNotNull null
+                val size = docSize(uri)
+                if (size <= 0) return@mapNotNull null
+                DownloadedTrack(id, uri, name, size, name.substringAfterLast('.'))
+            }
+            .sortedByDescending { docLastModified(it.uri) }
+
+    private fun findDoc(tree: Uri, name: String): Uri? =
+        listTreeDocuments(tree).firstOrNull { it.second == name }?.first
+
+    private fun queryLong(uri: Uri, column: String): Long {
+        val resolver = context.contentResolver
+        return resolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(column)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getLong(idx) else 0L
+        } ?: 0L
+    }
+
+    private fun docSize(uri: Uri): Long =
+        queryLong(uri, DocumentsContract.Document.COLUMN_SIZE)
+
+    private fun docLastModified(uri: Uri): Long =
+        queryLong(uri, DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 }

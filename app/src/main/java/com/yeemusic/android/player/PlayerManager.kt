@@ -1178,7 +1178,7 @@ class PlayerManager(
             val useSystem = settings.getUseSystemPlayer() && !systemPlayerDead
             val localPath = when {
                 // A downloaded copy wins: it is instant and works offline.
-                downloads?.hasFile(song.id) == true -> downloads.findFile(song.id)?.absolutePath
+                downloads?.hasFile(song.id) == true -> downloads.find(song.id)?.playableUri
                 song.uri.isNotBlank() -> song.uri
                 song.path.isNotBlank() -> song.path
                 else -> null
