@@ -90,6 +90,27 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
     // where new downloads will land.
     var boundDir by remember { mutableStateOf<String?>(null) }
 
+    fun load() {
+        loading = true
+        error = null
+        scope.launch {
+            try {
+                boundDir = actions.settings.getDownloadDirUri()
+                val list = actions.downloads.list()
+                tracks = list
+                used = list.sumOf { it.sizeBytes }
+                streamCache = runCatching { actions.downloads.streamCacheSize(actions.player.streamCacheDirectory) }.getOrDefault(0L)
+                songs = if (list.isEmpty()) emptyMap()
+                else runCatching { actions.musicApi.songDetail(list.map { it.songId }) }
+                    .getOrDefault(emptyList()).associateBy { it.id }
+            } catch (e: Exception) {
+                error = e.message ?: "加载失败"
+            } finally {
+                loading = false
+            }
+        }
+    }
+
     // SAF folder picker. Persisting read+write on the tree lets downloads land
     // in the chosen folder across reboots without any storage permission.
     val folderPicker = rememberLauncherForActivityResult(
@@ -166,27 +187,6 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
     /** Pushes every downloaded track, one at a time (CloudDrive serialises). */
     fun pushAllToCloud() {
         tracks.orEmpty().forEach { pushToCloud(it) }
-    }
-
-    fun load() {
-        loading = true
-        error = null
-        scope.launch {
-            try {
-                boundDir = actions.settings.getDownloadDirUri()
-                val list = actions.downloads.list()
-                tracks = list
-                used = list.sumOf { it.sizeBytes }
-                streamCache = runCatching { actions.downloads.streamCacheSize(actions.player.streamCacheDirectory) }.getOrDefault(0L)
-                songs = if (list.isEmpty()) emptyMap()
-                else runCatching { actions.musicApi.songDetail(list.map { it.songId }) }
-                    .getOrDefault(emptyList()).associateBy { it.id }
-            } catch (e: Exception) {
-                error = e.message ?: "加载失败"
-            } finally {
-                loading = false
-            }
-        }
     }
 
     LaunchedEffect(Unit) { load() }
