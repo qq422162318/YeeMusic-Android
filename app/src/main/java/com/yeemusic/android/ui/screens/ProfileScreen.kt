@@ -205,7 +205,7 @@ fun ProfileScreen(
                         ) {
                             Column(Modifier.padding(16.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CoverImage(u.avatarUrl, size = 60, shape = CircleShape, label = u.nickname)
+                                    CoverImage(u.avatarUrl, size = 60, shape = CircleShape, label = u.nickname, avatar = true)
                                     Spacer(Modifier.width(14.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(

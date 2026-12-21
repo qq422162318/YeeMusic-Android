@@ -1,6 +1,7 @@
 package com.yeemusic.android.ui.components
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -34,16 +35,27 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.yeemusic.android.R
+import com.yeemusic.android.YeeMusicApplication
 import com.yeemusic.android.api.Song
 import com.yeemusic.android.player.LyricParser
 
-/** Album art with a generated placeholder when the url is missing or broken. */
+/**
+ * Image with a placeholder when the url is missing or broken.
+ *
+ * With [avatar] the placeholder is a drawn person silhouette so a missing or
+ * unreachable avatar never shows a blank circle. The API serves avatar and
+ * cover URLs as path-relative strings, so they are resolved against the
+ * configured node here — otherwise Coil treats "avatars/x.png" as a local file
+ * and the image never loads.
+ */
 @Composable
 fun CoverImage(
     url: String?,
@@ -51,19 +63,30 @@ fun CoverImage(
     size: Int = 48,
     shape: Shape = RoundedCornerShape(12.dp),
     label: String = "",
+    avatar: Boolean = false,
 ) {
     val context = LocalContext.current
-    val request = remember(context, url, size) {
+    val resolvedUrl = remember(url) { resolveImageUrl(url) }
+    val request = remember(context, resolvedUrl, size) {
         ImageRequest.Builder(context)
-            .data(url)
+            .data(resolvedUrl)
             .size((size * context.resources.displayMetrics.density).toInt().coerceAtLeast(1))
             .crossfade(180)
             .build()
     }
     val target = modifier.size(size.dp).clip(shape)
     Box(target) {
-        PlaceholderCover(Modifier.fillMaxSize(), label)
-        if (!url.isNullOrBlank()) {
+        if (avatar) {
+            Image(
+                painter = painterResource(R.drawable.default_avatar),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            PlaceholderCover(Modifier.fillMaxSize(), label)
+        }
+        if (!resolvedUrl.isNullOrBlank()) {
             AsyncImage(
                 model = request,
                 contentDescription = label.ifBlank { "封面" },
@@ -72,6 +95,19 @@ fun CoverImage(
             )
         }
     }
+}
+
+/**
+ * Absolute (http/https) URLs pass through; path-relative ones get the
+ * configured API node prepended so Coil fetches them over the network instead
+ * of treating them as a local file.
+ */
+private fun resolveImageUrl(url: String?): String? {
+    if (url.isNullOrBlank()) return url
+    if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("//")) return url
+    val base = YeeMusicApplication.apiClient.baseUrl
+    if (base.isBlank()) return url
+    return base.trimEnd('/') + "/" + url.trimStart('/')
 }
 
 @Composable

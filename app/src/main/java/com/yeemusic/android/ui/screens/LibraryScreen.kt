@@ -165,6 +165,7 @@ fun LibraryScreen(
                             size = 60,
                             shape = CircleShape,
                             label = u?.nickname ?: "游客",
+                            avatar = true,
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
