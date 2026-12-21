@@ -135,8 +135,8 @@ class AppActions(private val scope: CoroutineScope) {
         return target
     }
 
-    fun download(id: Long) {
-        scope.launch { runCatching { downloads.download(id) } }
+    fun download(id: Long, title: String) {
+        scope.launch { runCatching { downloads.download(id, title) } }
     }
 
     /** Goes through the cache handle; deleting the files directly corrupts it. */

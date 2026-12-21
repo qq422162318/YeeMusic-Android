@@ -119,7 +119,7 @@ class DownloadManager(
         if (tree != null) {
             return listTreeDocuments(tree)
                 .firstOrNull { (uri, name) -> trackId(name) == songId && docSize(uri) > 0 }
-                ?.let { (uri, name) -> DownloadedTrack(songId, uri, name, docSize(uri), name.substringAfterLast('.')) }
+                ?.let { (uri, name) -> DownloadedTrack(songId, uri, displayName(name), docSize(uri), name.substringAfterLast('.')) }
         }
         return internalDir.listFiles()
             ?.firstOrNull { it.isFile && it.nameWithoutExtension == songId.toString() && it.length() > 0 }
@@ -129,10 +129,12 @@ class DownloadManager(
     // -- download ----------------------------------------------------------
 
     /**
-     * Downloads [songId] to disk. Fails for VIP/lost songs whose URL the
-     * backend will not issue.
+     * Downloads [songId] to disk. [title] is used to name the file in a bound
+     * folder (e.g. `<songId> - <title>.<ext>`) so the song shows its real name
+     * to the user. Fails for VIP/lost songs whose URL the backend will not
+     * issue.
      */
-    suspend fun download(songId: Long, level: String? = null): DownloadedTrack =
+    suspend fun download(songId: Long, title: String, level: String? = null): DownloadedTrack =
         withContext(Dispatchers.IO) {
             loadBoundFolder()
             val quality = level ?: settings.getQuality()
@@ -150,7 +152,7 @@ class DownloadManager(
 
             val ext = data.type?.takeIf { it.isNotBlank() } ?: "mp3"
             val tree = boundTreeUri
-            if (tree != null) downloadToTree(tree, songId, url, ext)
+            if (tree != null) downloadToTree(tree, songId, title, url, ext)
             else downloadToFile(songId, url, ext)
         }
 
@@ -177,14 +179,15 @@ class DownloadManager(
         }
     }
 
-    private fun downloadToTree(tree: Uri, songId: Long, url: String, ext: String): DownloadedTrack {
+    private fun downloadToTree(tree: Uri, songId: Long, title: String, url: String, ext: String): DownloadedTrack {
         val resolver = context.contentResolver
         val root = treeRoot(tree)
-        val finalName = "$songId.$ext"
+        val safeTitle = sanitizeTitle(title).ifBlank { songId.toString() }
+        val finalName = "$songId - $safeTitle.$ext"
         // Idempotent like the File path: reuse an existing, non-empty copy.
         val existing = findDoc(tree, finalName)
         if (existing != null && docSize(existing) > 0) {
-            return DownloadedTrack(songId, existing, finalName, docSize(existing), ext)
+            return DownloadedTrack(songId, existing, displayName(finalName), docSize(existing), ext)
         }
 
         var doc: Uri? = null
@@ -201,7 +204,7 @@ class DownloadManager(
             // temp name (still playable, just not the canonical name).
             val renamed = runCatching { DocumentsContract.renameDocument(resolver, created, finalName) }.getOrNull()
             val finalDoc = renamed ?: created
-            return DownloadedTrack(songId, finalDoc, finalName, docSize(finalDoc), ext)
+            return DownloadedTrack(songId, finalDoc, displayName(finalName), docSize(finalDoc), ext)
         } catch (e: Exception) {
             runCatching { doc?.let { DocumentsContract.deleteDocument(resolver, it) } }
             throw IOException("下载失败：${e.message}", e)
@@ -299,7 +302,22 @@ class DownloadManager(
     private fun treeRoot(tree: Uri): Uri =
         DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
 
-    private fun trackId(name: String): Long? = name.substringBeforeLast('.').toLongOrNull()
+    /**
+     * The song id embedded at the front of a stored file name: either the legacy
+     * `<songId>.<ext>` or the bound-folder `<songId> - <title>.<ext>`. Returns
+     * null for anything that is not one of ours.
+     */
+    private fun trackId(name: String): Long? =
+        name.substringBeforeLast('.').substringBefore(" - ").trim().toLongOrNull()
+
+    /** The user-facing name of a stored file, without the leading song id. */
+    private fun displayName(name: String): String = name.substringAfter(" - ", name)
+
+    /** Strip characters that are invalid in a file name and collapse whitespace. */
+    private fun sanitizeTitle(title: String): String =
+        title.replace(Regex("""[\\/:*?"<>|]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
 
     private fun listTreeDocuments(tree: Uri): List<Pair<Uri, String>> {
         val resolver = context.contentResolver
@@ -337,7 +355,7 @@ class DownloadManager(
                 val id = trackId(name) ?: return@mapNotNull null
                 val size = docSize(uri)
                 if (size <= 0) return@mapNotNull null
-                DownloadedTrack(id, uri, name, size, name.substringAfterLast('.'))
+                DownloadedTrack(id, uri, displayName(name), size, name.substringAfterLast('.'))
             }
             .sortedByDescending { docLastModified(it.uri) }
 

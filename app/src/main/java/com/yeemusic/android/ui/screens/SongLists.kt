@@ -173,7 +173,7 @@ fun SongListView(
                                     Icons.AutoMirrored.Filled.QueueMusic,
                                     "下一首",
                                 )
-                                RowAction({ actions.download(song.id) }, Icons.Filled.Download, "下载")
+                                RowAction({ actions.download(song.id, song.name) }, Icons.Filled.Download, "下载")
                             },
                         )
                     }
