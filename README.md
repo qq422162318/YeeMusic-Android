@@ -44,13 +44,13 @@
 ```kotlin
 val apiBaseUrl = (findProperty("apiBaseUrl") as? String)
     ?: (findProperty("VITE_API_BASE_URL") as? String)
-    ?: "http://your-ncm-api.example.com:4000"  // 生产节点用 -PapiBaseUrl 注入，勿写死在仓库里
+    ?: "http://116.205.124.216:4000"  // 工厂默认节点；编译时可用 -PapiBaseUrl 覆盖
 ```
 
 编译时覆盖：
 
 ```bash
-./gradlew assembleDebug -PapiBaseUrl=http://your-ncm-api.example.com:4000
+./gradlew assembleDebug -PapiBaseUrl=http://116.205.124.216:4000
 ```
 
 运行时也可以在 设置 → 网络 里改，并当场测试连通性 —— 不需要重新编译。
