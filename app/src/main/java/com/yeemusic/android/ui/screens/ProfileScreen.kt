@@ -114,7 +114,21 @@ fun ProfileScreen(
         }
     }
 
-    LaunchedEffect(Unit) { if (profileCache.get() == null) load() }
+    // Load from cache on entry, but detect a *stale* cache: if the cached
+    // snapshot contradicts the current login state (logged-in but cached user
+    // is null, or logged-out but cached user is present), the 30-minute TTL
+    // would otherwise keep the tab stuck on "未登录" after a login. Clearing
+    // and refetching only in that mismatch keeps normal tab switches instant.
+    LaunchedEffect(loggedIn) {
+        val cached = profileCache.peek()
+        val stale = (loggedIn && cached?.user == null) || (!loggedIn && cached?.user != null)
+        if (stale) {
+            profileCache.clear()
+            load()
+        } else if (profileCache.get() == null) {
+            load()
+        }
+    }
 
     Scaffold(
         topBar = {

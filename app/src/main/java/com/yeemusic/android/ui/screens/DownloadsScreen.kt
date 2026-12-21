@@ -62,7 +62,6 @@ import com.yeemusic.android.ui.components.EmptyView
 import com.yeemusic.android.ui.components.ErrorView
 import com.yeemusic.android.ui.components.currentSongId
 import com.yeemusic.android.ui.components.formatBytes
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -79,11 +78,18 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
     val currentId = actions.currentSongId()
     val context = LocalContext.current
 
-    // Per-track cloud-upload progress. The row shows a status line (and a
-    // cancel button) only while an entry exists here; entries are dropped once
-    // the upload settles so the row returns to its normal look.
+    // Per-track cloud-upload progress, keyed by songId. Rows read from the
+    // CloudDrive-wide StateFlow so progress keeps updating even when this
+    // screen is recreated mid-upload; entries map uri->state.
     val uploadStates = remember { mutableStateMapOf<Long, UploadState>() }
-    val uploadJobs = remember { mutableStateMapOf<Long, Job>() }
+    LaunchedEffect(Unit) {
+        actions.cloud.states.collect { states ->
+            uploadStates.clear()
+            tracks.orEmpty().forEach { track ->
+                states[track.uri.toString()]?.let { uploadStates[track.songId] = it }
+            }
+        }
+    }
 
     // The user-bound download folder (SAF tree uri), or null for the app-private
     // default. Mirrors actions.downloads.hasBoundFolder so the header can label
@@ -144,44 +150,26 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
 
     /** Pushes one downloaded track into the NetEase cloud drive. */
     fun pushToCloud(track: DownloadedTrack) {
-        if (uploadJobs.containsKey(track.songId)) return
         val upload = CloudDrive.Upload(
             uri = track.uri,
             name = track.name,
             sizeBytes = track.sizeBytes,
         )
-        uploadStates[track.songId] = UploadState.Hashing(upload)
-        val job = scope.launch {
-            actions.cloud.upload(upload).collect { state ->
-                uploadStates[track.songId] = state
-            }
-        }
-        uploadJobs[track.songId] = job
-        job.invokeOnCompletion {
-            uploadJobs.remove(track.songId)
-            val state = uploadStates[track.songId]
-            when (state) {
-                is UploadState.Done -> {
-                    Toast.makeText(
-                        context,
-                        "已上传「${track.name}」到网盘",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    scope.launch {
-                        delay(2500)
-                        if (uploadStates[track.songId] is UploadState.Done) {
-                            uploadStates.remove(track.songId)
-                        }
-                    }
+        // enqueue is idempotent per uri, so the per-track button and the
+        // whole-list button can both fire without starting a second transfer.
+        actions.cloud.enqueue(
+            upload,
+            onDone = {
+                Toast.makeText(context, "已上传「${track.name}」到网盘", Toast.LENGTH_SHORT).show()
+                scope.launch {
+                    delay(2500)
+                    actions.cloud.dismiss(track.uri.toString())
                 }
-                is UploadState.Failed -> Toast.makeText(
-                    context,
-                    "上传失败：${state.message}",
-                    Toast.LENGTH_SHORT,
-                ).show()
-                else -> Unit
-            }
-        }
+            },
+            onFailed = { msg ->
+                Toast.makeText(context, "上传失败：$msg", Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
     /** Pushes every downloaded track, one at a time (CloudDrive serialises). */
@@ -392,8 +380,7 @@ fun DownloadsScreen(actions: AppActions, onBack: () -> Unit) {
                                     // whole-list button) can be stopped.
                                     if (uploadState is UploadState.Hashing || uploadState is UploadState.Uploading) {
                                         IconButton(onClick = {
-                                            uploadJobs.remove(track.songId)?.cancel()
-                                            uploadStates.remove(track.songId)
+                                            actions.cloud.cancel(track.uri.toString())
                                         }) {
                                             Icon(
                                                 Icons.Filled.Close,

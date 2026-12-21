@@ -32,6 +32,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +88,7 @@ fun LibraryScreen(
     var subscribed by remember { mutableStateOf<List<Playlist>?>(cached?.subscribed) }
     val scope = rememberCoroutineScope()
     val currentId = actions.currentSongId()
+    val loggedIn by actions.settings.loggedIn.collectAsState(initial = false)
 
     fun load() {
         scope.launch {
@@ -109,10 +111,21 @@ fun LibraryScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    // Load from cache on entry, but detect a *stale* cache: if the cached
+    // snapshot contradicts the current login state (logged-in but cached user
+    // is null, or logged-out but cached user is present), the 30-minute TTL
+    // would otherwise keep the tab stuck on "未登录" after a login. Clearing
+    // and refetching only in that mismatch keeps normal tab switches instant.
+    LaunchedEffect(loggedIn) {
         actions.refreshLiked()
-        // Only refetch once the cached entry is missing or older than 30 min.
-        if (libraryCache.get() == null) load()
+        val cached = libraryCache.peek()
+        val stale = (loggedIn && cached?.user == null) || (!loggedIn && cached?.user != null)
+        if (stale) {
+            libraryCache.clear()
+            load()
+        } else if (libraryCache.get() == null) {
+            load()
+        }
     }
 
     Scaffold(

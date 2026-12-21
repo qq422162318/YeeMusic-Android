@@ -176,6 +176,19 @@ android {
         getByName("main") { res.srcDir("build/generated/networkconfig") }
     }
 
+    // One fixed signing key for every build, so an APK built today upgrades an
+    // APK installed yesterday. The stock debug keystore is regenerated per
+    // machine, which silently breaks update installs of the CI artifact.
+    // The keystore is committed by design: it only ever signs this app.
+    signingConfigs {
+        create("yeemusic") {
+            storeFile = file("keystore/yeemusic.jks")
+            storePassword = "yeemusic"
+            keyAlias = "yeemusic"
+            keyPassword = "yeemusic"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -184,9 +197,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            signingConfig = signingConfigs.getByName("yeemusic")
         }
         debug {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("yeemusic")
         }
     }
 

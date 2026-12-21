@@ -57,7 +57,7 @@ import com.yeemusic.android.ui.components.ErrorView
 import com.yeemusic.android.ui.components.SongRow
 import com.yeemusic.android.ui.components.currentSongId
 import com.yeemusic.android.ui.components.formatBytes
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Narrowed to audio: the picker is the only way in, so this is the whole filter. */
@@ -74,9 +74,15 @@ fun CloudScreen(actions: AppActions, onBack: () -> Unit) {
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // Keyed by the source uri so a row keeps its own progress as the list reloads.
+    // In-flight uploads, keyed by source uri, read from the CloudDrive-wide
+    // StateFlow so a screen recreation mid-upload does not orphan the row.
     val uploads = remember { mutableStateMapOf<String, UploadState>() }
-    val jobs = remember { mutableStateMapOf<String, Job>() }
+    LaunchedEffect(Unit) {
+        actions.cloud.states.collect { states ->
+            uploads.clear()
+            uploads.putAll(states)
+        }
+    }
 
     fun load() {
         loading = true
@@ -113,20 +119,17 @@ fun CloudScreen(actions: AppActions, onBack: () -> Unit) {
             }
             scope.launch {
                 val upload = actions.cloud.describe(uri) ?: return@launch
-                uploads[upload.uri.toString()] = UploadState.Hashing(upload)
-                val job = scope.launch {
-                    actions.cloud.upload(upload).collect { state ->
-                        uploads[upload.uri.toString()] = state
-                    }
-                }
-                jobs[upload.uri.toString()] = job
-                job.invokeOnCompletion {
-                    // Refresh so the new track shows up. A failed upload leaves
-                    // the list alone rather than appearing to have succeeded, and
-                    // a cancelled row may already have been removed by the time
-                    // this runs — hence the null check.
-                    if (uploads[upload.uri.toString()] is UploadState.Done) load()
-                }
+                actions.cloud.enqueue(
+                    upload,
+                    onDone = {
+                        // Refresh so the new track shows up.
+                        load()
+                        scope.launch {
+                            delay(2500)
+                            actions.cloud.dismiss(upload.uri.toString())
+                        }
+                    },
+                )
             }
         }
     }
@@ -217,10 +220,7 @@ fun CloudScreen(actions: AppActions, onBack: () -> Unit) {
                 }
                 UploadRow(
                     state = state,
-                    onCancel = {
-                        jobs.remove(upload.uri.toString())?.cancel()
-                        uploads.remove(upload.uri.toString())
-                    },
+                    onCancel = { actions.cloud.cancel(upload.uri.toString()) },
                 )
             }
 
