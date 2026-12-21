@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
+import org.json.JSONObject
 
 /** Prefer Android/data/<package>/cache without requesting storage permissions. */
 internal fun Context.musicCacheDirectory(): File {
@@ -39,8 +40,9 @@ internal fun Context.musicCacheDirectory(): File {
  *    no storage permission is required either. Read/write access is persisted
  *    at pick time.
  *
- * Files are named `<songId>.<ext>` in both backends so they are trivially
- * locatable when the user plays the song again.
+ * Files are named `<songId>.mp3` in the internal backend and `<title>.mp3` in a
+ * bound folder, so a downloaded song shows its real name to the user. Bound
+ * files keep their song id in a persisted index (see [rememberSong]).
  */
 class DownloadManager(
     private val context: Context,
@@ -49,6 +51,59 @@ class DownloadManager(
 ) {
 
     private val internalDir: File = context.filesDir.resolve("downloads").apply { mkdirs() }
+
+    // -- bound-folder song index --------------------------------------------
+    // Bound-folder files are named `<歌曲名>.mp3` (clean, human-readable), which
+    // carries no song id. This map recovers it: filename -> songId, persisted so
+    // the downloads list survives a process restart. Legacy files named
+    // `<songId> - <title>.<ext>` are still recognised via [legacySongId].
+    private val indexLock = Any()
+    private val indexFile: File get() = File(context.filesDir, "download_index.json")
+    @Volatile private var index: Map<String, Long> = loadIndex()
+
+    private fun loadIndex(): Map<String, Long> = runCatching {
+        val text = indexFile.takeIf { it.exists() }?.readText() ?: return@runCatching emptyMap()
+        val obj = JSONObject(text)
+        val out = mutableMapOf<String, Long>()
+        val names = obj.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            val id = obj.optLong(name, -1L)
+            if (id > 0) out[name] = id
+        }
+        out
+    }.getOrDefault(emptyMap())
+
+    private fun saveIndex() {
+        runCatching {
+            val obj = JSONObject()
+            index.forEach { (name, id) -> obj.put(name, id) }
+            indexFile.writeText(obj.toString())
+        }
+    }
+
+    private fun rememberSong(filename: String, songId: Long) {
+        synchronized(indexLock) {
+            index = index + (filename to songId)
+            saveIndex()
+        }
+    }
+
+    private fun pruneIndex(present: Set<String>) {
+        synchronized(indexLock) {
+            val pruned = index.filterKeys { it in present }
+            if (pruned.size != index.size) {
+                index = pruned
+                saveIndex()
+            }
+        }
+    }
+
+    private fun songIdFor(name: String): Long? = index[name] ?: legacySongId(name)
+
+    /** Song id embedded in a legacy `<songId> - <title>.<ext>` filename. */
+    private fun legacySongId(name: String): Long? =
+        name.substringBeforeLast('.').substringBefore(" - ").trim().toLongOrNull()
 
     /** Cached bound-tree uri; null = use [internalDir]. Kept in sync with the
      *  settings pref via [loadBoundFolder]/[setBoundFolder]. */
@@ -108,7 +163,7 @@ class DownloadManager(
         val tree = boundTreeUri
         if (tree != null) {
             return listTreeDocuments(tree).any { (uri, name) ->
-                trackId(name) == songId && docSize(uri) > 0
+                songIdFor(name) == songId && docSize(uri) > 0
             }
         }
         return internalDir.listFiles()?.any { it.isFile && it.nameWithoutExtension == songId.toString() && it.length() > 0 } == true
@@ -118,7 +173,7 @@ class DownloadManager(
         val tree = boundTreeUri
         if (tree != null) {
             return listTreeDocuments(tree)
-                .firstOrNull { (uri, name) -> trackId(name) == songId && docSize(uri) > 0 }
+                .firstOrNull { (uri, name) -> songIdFor(name) == songId && docSize(uri) > 0 }
                 ?.let { (uri, name) -> DownloadedTrack(songId, uri, displayName(name), docSize(uri), name.substringAfterLast('.')) }
         }
         return internalDir.listFiles()
@@ -129,15 +184,18 @@ class DownloadManager(
     // -- download ----------------------------------------------------------
 
     /**
-     * Downloads [songId] to disk. [title] is used to name the file in a bound
-     * folder (e.g. `<songId> - <title>.<ext>`) so the song shows its real name
-     * to the user. Fails for VIP/lost songs whose URL the backend will not
-     * issue.
+     * Downloads [songId] to disk as MP3. [title] is used to name the file in a
+     * bound folder (e.g. `<title>.mp3`) so the song shows its real name to the
+     * user. Fails for VIP/lost songs whose URL the backend will not issue.
      */
     suspend fun download(songId: Long, title: String, level: String? = null): DownloadedTrack =
         withContext(Dispatchers.IO) {
             loadBoundFolder()
-            val quality = level ?: settings.getQuality()
+            // Downloads are always MP3: cap the ladder at 320 kbps so the file is
+            // never a lossless FLAC (large, and frequently fails to upload to the
+            // cloud drive). Playback still honours the user's chosen quality.
+            val requested = level ?: settings.getQuality()
+            val quality = if (requested == "lossless" || requested == "hires") "exhigh" else requested
             // Same escalation the player uses: unlocked request first, then the
             // 解锁 mirror, and only then a lower bitrate. A 试听 fragment is
             // never what should land on disk.
@@ -150,7 +208,7 @@ class DownloadManager(
             val url = data?.url
                 ?: throw IOException("无法获取下载地址（可能是 VIP 或版权受限歌曲）")
 
-            val ext = data.type?.takeIf { it.isNotBlank() } ?: "mp3"
+            val ext = "mp3"
             val tree = boundTreeUri
             if (tree != null) downloadToTree(tree, songId, title, url, ext)
             else downloadToFile(songId, url, ext)
@@ -183,16 +241,19 @@ class DownloadManager(
         val resolver = context.contentResolver
         val root = treeRoot(tree)
         val safeTitle = sanitizeTitle(title).ifBlank { songId.toString() }
-        val finalName = "$songId - $safeTitle.$ext"
+        // Clean, human-readable name without the song-id prefix. The song id is
+        // kept in the persisted index so the downloads list can still find it.
+        val finalName = "$safeTitle.mp3"
         // Idempotent like the File path: reuse an existing, non-empty copy.
         val existing = findDoc(tree, finalName)
         if (existing != null && docSize(existing) > 0) {
+            rememberSong(finalName, songId)
             return DownloadedTrack(songId, existing, displayName(finalName), docSize(existing), ext)
         }
 
         var doc: Uri? = null
         try {
-            val created = DocumentsContract.createDocument(resolver, root, "audio/*", "$finalName.tmp")
+            val created = DocumentsContract.createDocument(resolver, root, "audio/mpeg", "$finalName.tmp")
                 ?: throw IOException("无法创建文件")
             doc = created
             val out = resolver.openOutputStream(created, "w")
@@ -204,6 +265,7 @@ class DownloadManager(
             // temp name (still playable, just not the canonical name).
             val renamed = runCatching { DocumentsContract.renameDocument(resolver, created, finalName) }.getOrNull()
             val finalDoc = renamed ?: created
+            rememberSong(finalName, songId)
             return DownloadedTrack(songId, finalDoc, displayName(finalName), docSize(finalDoc), ext)
         } catch (e: Exception) {
             runCatching { doc?.let { DocumentsContract.deleteDocument(resolver, it) } }
@@ -302,15 +364,7 @@ class DownloadManager(
     private fun treeRoot(tree: Uri): Uri =
         DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
 
-    /**
-     * The song id embedded at the front of a stored file name: either the legacy
-     * `<songId>.<ext>` or the bound-folder `<songId> - <title>.<ext>`. Returns
-     * null for anything that is not one of ours.
-     */
-    private fun trackId(name: String): Long? =
-        name.substringBeforeLast('.').substringBefore(" - ").trim().toLongOrNull()
-
-    /** The user-facing name of a stored file, without the leading song id. */
+    /** The user-facing name of a stored file, without a leading song id. */
     private fun displayName(name: String): String = name.substringAfter(" - ", name)
 
     /** Strip characters that are invalid in a file name and collapse whitespace. */
@@ -349,15 +403,18 @@ class DownloadManager(
         return result
     }
 
-    private fun listTree(tree: Uri): List<DownloadedTrack> =
-        listTreeDocuments(tree)
-            .mapNotNull { (uri, name) ->
-                val id = trackId(name) ?: return@mapNotNull null
-                val size = docSize(uri)
-                if (size <= 0) return@mapNotNull null
-                DownloadedTrack(id, uri, displayName(name), size, name.substringAfterLast('.'))
-            }
-            .sortedByDescending { docLastModified(it.uri) }
+    private fun listTree(tree: Uri): List<DownloadedTrack> {
+        val docs = listTreeDocuments(tree)
+        val present = docs.mapTo(HashSet()) { it.second }
+        val tracks = docs.mapNotNull { (uri, name) ->
+            val id = songIdFor(name) ?: return@mapNotNull null
+            val size = docSize(uri)
+            if (size <= 0) return@mapNotNull null
+            DownloadedTrack(id, uri, displayName(name), size, name.substringAfterLast('.'))
+        }.sortedByDescending { docLastModified(it.uri) }
+        pruneIndex(present)
+        return tracks
+    }
 
     private fun findDoc(tree: Uri, name: String): Uri? =
         listTreeDocuments(tree).firstOrNull { it.second == name }?.first

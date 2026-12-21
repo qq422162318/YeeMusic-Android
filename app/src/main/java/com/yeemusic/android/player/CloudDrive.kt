@@ -69,10 +69,11 @@ class CloudDrive(
 
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        // The read timeout only bounds the gap between bytes, so it can be
-        // generous without risking a stuck-socket leak.
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
+        // Generous timeouts: a slow mobile uplink can take several minutes to
+        // push a multi-MB file, and a timeout mid-transfer shows up as a
+        // confusing "upload failed" toast.
+        .readTimeout(300, TimeUnit.SECONDS)
+        .writeTimeout(300, TimeUnit.SECONDS)
         .build()
 
     /** Reads a document's display name and size without opening the stream. */
