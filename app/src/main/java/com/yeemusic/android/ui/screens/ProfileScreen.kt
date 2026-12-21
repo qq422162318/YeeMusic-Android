@@ -96,11 +96,13 @@ fun ProfileScreen(
         scope.launch {
             val uid = actions.settings.userId.first()
             if (uid <= 0L) {
+                // Not logged in: render "未登录" with no cached snapshot, so a
+                // logged-out session never shows a stale profile.
                 user = null
                 playlists = emptyList()
                 subCount = null
                 likedCount = 0L
-                profileCache.put(ProfileData(user, playlists, subCount, likedCount))
+                profileCache.clear()
                 loading = false
                 return@launch
             }
@@ -114,19 +116,28 @@ fun ProfileScreen(
         }
     }
 
-    // Load from cache on entry, but detect a *stale* cache: if the cached
-    // snapshot contradicts the current login state (logged-in but cached user
-    // is null, or logged-out but cached user is present), the 30-minute TTL
-    // would otherwise keep the tab stuck on "未登录" after a login. Clearing
-    // and refetching only in that mismatch keeps normal tab switches instant.
+    // Only fetch and cache once logged in. While logged out the tab renders
+    // "未登录" immediately with no network call and no cached snapshot, so a
+    // fresh install or a logged-out session never shows a spinner or a stale
+    // profile. The stale-cache branch still catches the login transition (a
+    // logged-out snapshot cached earlier must not survive a login).
     LaunchedEffect(loggedIn) {
-        val cached = profileCache.peek()
-        val stale = (loggedIn && cached?.user == null) || (!loggedIn && cached?.user != null)
-        if (stale) {
+        if (loggedIn) {
+            val cached = profileCache.peek()
+            if (cached == null || cached.user == null) {
+                profileCache.clear()
+                load()
+            } else if (profileCache.get() == null) {
+                load()
+            }
+        } else {
             profileCache.clear()
-            load()
-        } else if (profileCache.get() == null) {
-            load()
+            user = null
+            playlists = emptyList()
+            subCount = null
+            likedCount = 0L
+            loading = false
+            error = null
         }
     }
 

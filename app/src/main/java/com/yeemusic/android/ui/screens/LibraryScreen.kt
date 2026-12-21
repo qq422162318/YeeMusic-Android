@@ -94,12 +94,14 @@ fun LibraryScreen(
         scope.launch {
             val uid = actions.settings.userId.first()
             if (uid <= 0L) {
+                // Not logged in: render "未登录" with no network call and no
+                // cached snapshot, so a logged-out session never requests data.
                 user = null
                 liked = emptyList()
-                recent = runCatching { actions.musicApi.recentSongs() }.getOrDefault(emptyList())
+                recent = emptyList()
                 created = emptyList()
                 subscribed = emptyList()
-                libraryCache.put(LibraryData(user, liked, recent, created, subscribed))
+                libraryCache.clear()
                 return@launch
             }
             user = runCatching { actions.musicApi.userDetail(uid) }.getOrNull()
@@ -111,20 +113,28 @@ fun LibraryScreen(
         }
     }
 
-    // Load from cache on entry, but detect a *stale* cache: if the cached
-    // snapshot contradicts the current login state (logged-in but cached user
-    // is null, or logged-out but cached user is present), the 30-minute TTL
-    // would otherwise keep the tab stuck on "未登录" after a login. Clearing
-    // and refetching only in that mismatch keeps normal tab switches instant.
+    // Only fetch and cache once logged in. While logged out the tab renders
+    // "未登录" immediately with no network call and no cached snapshot, so a
+    // fresh install or a logged-out session never shows a spinner or a stale
+    // library. The stale-cache branch still catches the login transition (a
+    // logged-out snapshot cached earlier must not survive a login).
     LaunchedEffect(loggedIn) {
-        actions.refreshLiked()
-        val cached = libraryCache.peek()
-        val stale = (loggedIn && cached?.user == null) || (!loggedIn && cached?.user != null)
-        if (stale) {
+        if (loggedIn) {
+            actions.refreshLiked()
+            val cached = libraryCache.peek()
+            if (cached == null || cached.user == null) {
+                libraryCache.clear()
+                load()
+            } else if (libraryCache.get() == null) {
+                load()
+            }
+        } else {
             libraryCache.clear()
-            load()
-        } else if (libraryCache.get() == null) {
-            load()
+            user = null
+            liked = emptyList()
+            recent = emptyList()
+            created = emptyList()
+            subscribed = emptyList()
         }
     }
 

@@ -47,6 +47,7 @@ import com.yeemusic.android.api.Playlist
 import com.yeemusic.android.api.Song
 import com.yeemusic.android.player.RepeatMode
 import com.yeemusic.android.ui.AppActions
+import com.yeemusic.android.ui.cache.TimedCache
 import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.EmptyView
 import com.yeemusic.android.ui.components.ErrorView
@@ -88,48 +89,56 @@ fun SongListView(
             )
         },
     ) { padding ->
-        when {
-            loading -> {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(padding),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) { CircularProgressIndicator() }
-            }
-
-            error != null -> ErrorView(error, onRetry, modifier = Modifier.padding(padding))
-
-            else -> LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                item {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CoverImage(cover, size = 84, shape = RoundedCornerShape(8.dp), label = title)
-                            Spacer(Modifier.width(16.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(title, style = MaterialTheme.typography.titleLarge)
-                                if (subtitle != null) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+        // Render the UI framework (top bar, cover, title, subtitle, header)
+        // immediately; only the network-dependent song list below shows a
+        // loading indicator while its request is in flight. Cached content is
+        // shown as-is during a background refresh rather than being blanked.
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            item {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CoverImage(cover, size = 84, shape = RoundedCornerShape(8.dp), label = title)
+                        Spacer(Modifier.width(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = MaterialTheme.typography.titleLarge)
+                            if (subtitle != null) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
-                        if (headerExtra != null) {
-                            Spacer(Modifier.height(10.dp))
-                            headerExtra()
-                        }
+                    }
+                    if (headerExtra != null) {
+                        Spacer(Modifier.height(10.dp))
+                        headerExtra()
                     }
                 }
+            }
 
-                if (songs.isEmpty()) {
-                    item { EmptyView("暂无歌曲") }
-                } else {
+            when {
+                // Only surface an error when there is nothing cached to show.
+                songs.isEmpty() && error != null -> item {
+                    ErrorView(error, onRetry, modifier = Modifier.fillMaxWidth())
+                }
+
+                // Network content not loaded yet: show a loading indicator in
+                // the list area while the framework above stays visible.
+                songs.isEmpty() && loading -> item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) { CircularProgressIndicator() }
+                }
+
+                songs.isEmpty() -> item { EmptyView("暂无歌曲") }
+
+                else -> {
                     item {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -192,22 +201,37 @@ fun SongListView(
     }
 }
 
+private data class PlaylistData(val playlist: Playlist, val songs: List<Song>)
+
+/** Survives navigation so a previously opened playlist renders instantly and
+ *  only refetches once its entry is older than 30 minutes. Keyed by playlist
+ *  id so re-entering any viewed playlist loads directly. */
+private val playlistCache = TimedCache<Map<Long, PlaylistData>>()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlaylistScreen(playlistId: Long, actions: AppActions, onBack: () -> Unit) {
-    var playlist by remember { mutableStateOf<Playlist?>(null) }
-    var songs by remember { mutableStateOf<List<Song>?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    val cached = playlistCache.peek()?.get(playlistId)
+    var playlist by remember { mutableStateOf<Playlist?>(cached?.playlist) }
+    var songs by remember { mutableStateOf<List<Song>?>(cached?.songs) }
+    var loading by remember { mutableStateOf(cached == null) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     fun load() {
-        loading = true
+        // Keep showing cached content while refreshing; only show a spinner on
+        // the very first load (or a retry) before anything is on screen.
+        if (playlist == null) loading = true
         error = null
         scope.launch {
             try {
-                playlist = actions.musicApi.playlistDetail(playlistId)
-                songs = actions.musicApi.playlistTracksAll(playlistId)
+                val pl = actions.musicApi.playlistDetail(playlistId)
+                val tr = actions.musicApi.playlistTracksAll(playlistId)
+                playlist = pl
+                songs = tr
+                val m = playlistCache.peek()?.toMutableMap() ?: mutableMapOf()
+                m[playlistId] = PlaylistData(pl, tr)
+                playlistCache.put(m)
             } catch (e: Exception) {
                 error = e.message ?: "加载失败"
             } finally {
@@ -216,7 +240,11 @@ fun PlaylistScreen(playlistId: Long, actions: AppActions, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(playlistId) { load() }
+    LaunchedEffect(playlistId) {
+        // Show cached instantly; only hit the network when this playlist is
+        // missing or older than the 30-minute TTL.
+        if (playlistCache.get()?.get(playlistId) == null) load()
+    }
 
     val pl = playlist
     SongListView(
