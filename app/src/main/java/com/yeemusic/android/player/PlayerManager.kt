@@ -403,7 +403,7 @@ private class MediaPlayerBridge(
     override fun seekToNextMediaItem() {}
     override fun seekToPreviousMediaItem() {}
     override fun next() {
-        onCompletion(false)
+        onCompletion(playerGeneration)
     }
 
     override fun stop() {}
