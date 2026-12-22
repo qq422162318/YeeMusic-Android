@@ -89,6 +89,26 @@ class PlaybackService : MediaSessionService() {
     }
 
     /**
+     * Keep playing when the user swipes the app away from Recents.
+     *
+     * Media3's default [MediaSessionService.onTaskRemoved] stops the service
+     * whenever playback is not actively ongoing (i.e. when paused or idle),
+     * which lets the OS reclaim the process the moment the task disappears. For
+     * a music app that is the wrong trade: a queued-but-paused song should stay
+     * resumable, so the service is kept alive as long as anything is queued.
+     * The service is already in the foreground, so it simply stays up.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (YeeMusicApplication.player.state.value.hasMedia) {
+            // Something is queued: keep the service alive and do NOT delegate to
+            // the base implementation, which would stopSelf() as soon as
+            // playback is paused rather than actively playing.
+            return
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    /**
      * Hand out the one session the app already owns. The notification and the
      * media keys both describe this object, so nothing has to be kept in sync.
      */

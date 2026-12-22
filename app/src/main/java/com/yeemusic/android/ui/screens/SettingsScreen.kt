@@ -3,6 +3,10 @@ package com.yeemusic.android.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -55,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.yeemusic.android.api.normalizeApiUrl
 import com.yeemusic.android.BuildConfig
 import com.yeemusic.android.log.AppLogger
@@ -107,10 +112,18 @@ fun SettingsScreen(actions: AppActions, onBack: () -> Unit, onLogin: () -> Unit)
     var resetConfirm by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
+    var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(LocalContext.current)) }
 
     LaunchedEffect(apiUrl) { urlDraft = apiUrl }
     LaunchedEffect(cacheLimit) { cacheDraft = cacheLimit.toString() }
     LaunchedEffect(Unit) { readStorageUsage(actions) { _, d, s -> downloadBytes = d; streamCacheBytes = s } }
+    // Re-read the exemption state whenever the screen regains the foreground,
+    // so the "后台保活" row reflects the result of the system dialog the moment
+    // the user comes back.
+    LifecycleResumeEffect(Unit) {
+        batteryExempt = isIgnoringBatteryOptimizations(LocalContext.current)
+        onPauseOrDispose { }
+    }
 
     fun refreshUsage() {
         scope.launch {
@@ -331,6 +344,39 @@ fun SettingsScreen(actions: AppActions, onBack: () -> Unit, onLogin: () -> Unit)
                         }
                     }
                 }
+            }
+            item {
+                // Background keep-alive: aggressive OEM power managers (MIUI,
+                // FlymeOS, ColorOS...) reclaim the whole playback process even
+                // while a song is actively playing unless the app is exempted
+                // from battery optimization. This row shows the current state
+                // and opens the system exemption dialog when tapped.
+                val context = LocalContext.current
+                SettingsRow(
+                    icon = Icons.Filled.Settings,
+                    label = "后台保活（忽略电池优化）",
+                    value = if (batteryExempt) "已开启" else "未开启",
+                    onClick = {
+                        if (isIgnoringBatteryOptimizations(context)) {
+                            Toast.makeText(context, "后台保活已开启", Toast.LENGTH_SHORT).show()
+                        } else {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }.onFailure {
+                                Toast.makeText(
+                                    context,
+                                    "系统未提供该设置，请在系统设置中手动关闭对本应用的电池优化",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        }
+                    },
+                )
             }
             item {
                 Surface(
@@ -559,4 +605,10 @@ private fun SettingsRow(
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = tint)
         }
     }
+}
+
+/** Whether this app is exempt from the system's battery optimization. */
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
