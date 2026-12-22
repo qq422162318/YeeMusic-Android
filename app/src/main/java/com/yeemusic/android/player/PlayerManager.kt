@@ -32,12 +32,15 @@ import com.yeemusic.android.api.MusicApi
 import com.yeemusic.android.api.Song
 import com.yeemusic.android.api.SongUrlData
 import com.yeemusic.android.settings.SettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -97,34 +100,65 @@ private data class MediaTarget(
 private class MediaPlayerBridge(
     private val context: Context,
     private val volume: Float,
-    private val onPrepared: (Long) -> Unit,
-    private val onCompletion: () -> Unit,
-    private val onError: (Int, Int) -> Boolean,
+    private val onPrepared: (Long, Long) -> Unit,
+    private val onCompletion: (Long) -> Unit,
+    private val onError: (Long, Int, Int) -> Boolean,
 ) : Player {
 
     @Volatile
     var volumeLevel = volume
 
+    private var nextPlayerGeneration = 0L
+
+    @Volatile
+    private var playerGeneration = 0L
+
+    @Volatile
+    private var playerFailed = false
+
     private var mediaPlayer = createMediaPlayer()
     private var cachedSource: CacheMediaDataSource? = null
 
-    private fun createMediaPlayer() = MediaPlayer().apply {
-        setAudioAttributes(
-            PlatformAudioAttributes.Builder()
-                .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
-                .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
-                .build(),
-        )
-        setVolume(volumeLevel, volumeLevel)
-        setOnPreparedListener { onPrepared(it.duration.toLong()) }
-        setOnCompletionListener { onCompletion() }
-        setOnBufferingUpdateListener { _, buffered -> bufferedPercent = buffered }
-        setOnErrorListener { _, what, extra ->
-            runCatching { onError(what, extra) }
-                .onFailure { DiagnosticReport.note("system player error callback: ${it.message}") }
-            true
+    private fun createMediaPlayer(): MediaPlayer {
+        val generation = ++nextPlayerGeneration
+        playerGeneration = generation
+        playerFailed = false
+        return MediaPlayer().apply {
+            setAudioAttributes(
+                PlatformAudioAttributes.Builder()
+                    .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+                    .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
+            setVolume(volumeLevel, volumeLevel)
+            setOnPreparedListener {
+                if (generation == playerGeneration && !playerFailed) {
+                    onPrepared(it.duration.toLong(), generation)
+                }
+            }
+            setOnCompletionListener {
+                if (generation == playerGeneration && !playerFailed) {
+                    playing = false
+                    fire { it.onIsPlayingChanged(false) }
+                    onCompletion(generation)
+                }
+            }
+            setOnBufferingUpdateListener { _, buffered ->
+                if (generation == playerGeneration) bufferedPercent = buffered
+            }
+            setOnErrorListener { _, what, extra ->
+                if (generation == playerGeneration) {
+                    playerFailed = true
+                    runCatching { onError(generation, what, extra) }
+                        .onFailure { DiagnosticReport.note("system player error callback: ${it.message}") }
+                }
+                true
+            }
         }
     }
+
+    fun isCurrentPlayer(generation: Long): Boolean = generation == playerGeneration
+    fun currentGeneration(): Long = playerGeneration
 
     private val listeners = mutableListOf<Player.Listener>()
 
@@ -230,11 +264,17 @@ private class MediaPlayerBridge(
     fun stopPlayback() {
         playing = false
         prepared = false
+        fire { it.onIsPlayingChanged(false) }
+        fire { it.onPlaybackStateChanged(Player.STATE_IDLE) }
         runCatching { mediaPlayer.stop() }
             .onFailure { DiagnosticReport.note("system player stop: ${it.message}") }
     }
 
     fun releasePlayer() {
+        // Invalidate listeners before release: callbacks already queued on the
+        // MediaPlayer looper must not affect the next track.
+        playerGeneration = ++nextPlayerGeneration
+        playerFailed = true
         playing = false
         prepared = false
         mediaPlayer.release()
@@ -243,6 +283,8 @@ private class MediaPlayerBridge(
     }
 
     fun disposePlayer() {
+        playerGeneration = ++nextPlayerGeneration
+        playerFailed = true
         playing = false
         prepared = false
         listeners.clear()
@@ -475,6 +517,24 @@ class PlayerManager(
     @Volatile
     private var currentLoadJob: Job? = null
 
+    /** Invalidates callbacks and timeouts belonging to an older queue load. */
+    @Volatile
+    private var loadGeneration: Long = 0L
+    @Volatile
+    private var exoSourceGeneration: Long = -1L
+    @Volatile
+    private var exoSourceSongId: String? = null
+    @Volatile
+    private var exoReadyGeneration: Long = -1L
+    @Volatile
+    private var exoFailedGeneration: Long = -1L
+    @Volatile
+    private var systemPlayerLoadGeneration: Long = -1L
+    @Volatile
+    private var systemPlayerGeneration: Long = -1L
+    private var prepareTimeoutJob: Job? = null
+    private var lastFinishedGeneration: Long = -1L
+
     val streamCacheDirectory = context.musicCacheDirectory()
 
     private val cache: SimpleCache? = openCache()
@@ -556,12 +616,20 @@ class PlayerManager(
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
-            if (state == Player.STATE_ENDED) {
-                // The one signal media3 guarantees for "this item played out".
-                // onMediaItemTransition cannot serve here: exactly one item is
-                // ever loaded, so the transition reason is never AUTO — the
-                // player reaches STATE_ENDED without a transition event at all.
-                onItemFinished()
+            if (state == Player.STATE_READY && exoSourceGeneration == loadGeneration) {
+                exoReadyGeneration = exoSourceGeneration
+                exoFailedGeneration = -1L
+            } else if (state == Player.STATE_ENDED) {
+                // Only a ready, non-failed active source can represent natural EOF.
+                // Error/stale END events must never be interpreted as a queue skip.
+                val activeId = queue.getOrNull(current)?.id?.toString()
+                if (exoReadyGeneration == exoSourceGeneration &&
+                    exoFailedGeneration != exoSourceGeneration &&
+                    player.currentMediaItem?.mediaId == activeId &&
+                    exoSourceSongId == activeId
+                ) {
+                    onItemFinished(exoSourceGeneration)
+                }
             }
             _state.update { it.copy(isPlaying = player.playWhenReady && state == Player.STATE_READY) }
         }
@@ -577,11 +645,14 @@ class PlayerManager(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            exoFailedGeneration = exoSourceGeneration
+            exoReadyGeneration = -1L
+            if (exoSourceGeneration != loadGeneration) return
             isLoading = false
             val songName = queue.getOrNull(current)?.name ?: "?"
             AppLogger.e(TAG, "playback failed for $songName", error)
             errorText = describePlaybackError(error, queue.getOrNull(current))
-            _state.update { it.copy(isLoading = false, error = errorText) }
+            _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -660,14 +731,15 @@ class PlayerManager(
     private val bridge = MediaPlayerBridge(
         context,
         volume = 1f,
-        onPrepared = { duration ->
-            onSystemPrepared(duration)
+        onPrepared = { duration, playerGeneration ->
+            onSystemPrepared(duration, playerGeneration)
         },
-        onCompletion = {
-            skip(delta = 1)
+        onCompletion = { playerGeneration ->
+            onSystemCompletion(playerGeneration)
         },
-        onError = { what, extra ->
-            onSystemError(what, extra); true
+        onError = { playerGeneration, what, extra ->
+            onSystemError(playerGeneration, what, extra)
+            true
         },
     )
 
@@ -746,6 +818,7 @@ class PlayerManager(
     fun insertAt(song: Song, index: Int) {
         val clamped = index.coerceIn(0, queue.size)
         queue.add(clamped, song)
+        if (current >= 0 && clamped <= current) current++
         refresh()
     }
 
@@ -753,9 +826,17 @@ class PlayerManager(
         if (index !in queue.indices) return
         queue.removeAt(index)
         if (queue.isEmpty()) {
+            ++loadGeneration
+            currentLoadJob?.cancel()
+            currentLoadJob = null
+            prepareTimeoutJob?.cancel()
+            prepareTimeoutJob = null
+            resolvingFor = null
             current = -1
+            isLoading = false
             lyric = ParsedLyric()
             releaseSystemPlayer()
+            player.pause()
             player.clearMediaItems()
             errorText = null
             refresh()
@@ -773,20 +854,35 @@ class PlayerManager(
 
     fun moveTo(index: Int, target: Int) {
         if (index !in queue.indices || target !in queue.indices) return
+        val wasCurrent = index == current
         val moved = queue.removeAt(index)
         queue.add(target, moved)
-        if (index < current && target >= current) current++
+        if (wasCurrent) current = target
+        else if (index < current && target >= current) current++
         else if (index > current && target <= current) current--
         clampIndex()
         refresh()
     }
 
     fun clearQueue() {
+        ++loadGeneration
+        currentLoadJob?.cancel()
+        currentLoadJob = null
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = null
+        resolvingFor = null
+        systemPlayerLoadGeneration = -1L
+        systemPlayerGeneration = -1L
+        exoSourceGeneration = -1L
+        exoSourceSongId = null
+        exoReadyGeneration = -1L
         queue.clear()
         current = -1
         lyric = ParsedLyric()
         errorText = null
+        isLoading = false
         releaseSystemPlayer()
+        player.pause()
         player.clearMediaItems()
         refresh()
         stopPlaybackService()
@@ -940,11 +1036,29 @@ class PlayerManager(
      * still finishing the track it is leaving, the state has already moved on and
      * the ENDED for the abandoned song must not advance the queue a second time.
      */
-    private fun onItemFinished() {
-        if (queue.isEmpty()) return
-        if (currentLoadJob?.isActive == true) return
-        AppLogger.i(TAG, "queue advance on STATE_ENDED: ${queue.getOrNull(current)?.name ?: "?"}")
+    private fun onItemFinished(generation: Long) {
+        if (queue.isEmpty() || generation != loadGeneration) return
+        if (lastFinishedGeneration == generation) return
+        if (usingSystemPlayer && systemPlayerLoadGeneration != generation) return
+        if (!usingSystemPlayer && exoSourceGeneration != generation) return
+        lastFinishedGeneration = generation
+        AppLogger.i(TAG, "queue advance on completion: ${queue.getOrNull(current)?.name ?: "?"}")
+
+        if (repeat == RepeatMode.SEQUENCE && current == queue.lastIndex) {
+            if (usingSystemPlayer) bridge.pausePlayback() else player.pause()
+            isLoading = false
+            _state.update { it.copy(isPlaying = false, isLoading = false) }
+            return
+        }
         skip(delta = 1)
+    }
+
+    private fun onSystemCompletion(playerGeneration: Long) {
+        if (!usingSystemPlayer || playerGeneration != systemPlayerGeneration) return
+        if (!bridge.isCurrentPlayer(playerGeneration) || !bridge.prepared) return
+        if (systemPlayerLoadGeneration != loadGeneration) return
+        prepareTimeoutJob?.cancel()
+        onItemFinished(systemPlayerLoadGeneration)
     }
 
     fun seekTo(ms: Long) {
@@ -1011,15 +1125,31 @@ class PlayerManager(
 
     private fun loadCurrent() {
         val song = queue.getOrNull(current) ?: return
-        pendingSeekMs = null
+        val generation = ++loadGeneration
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = null
+        currentLoadJob?.cancel()
+        if (usingSystemPlayer) releaseSystemPlayer()
+        player.pause()
+        player.clearMediaItems()
         resolvingFor = song
+        exoSourceGeneration = -1L
+        exoSourceSongId = null
+        exoReadyGeneration = -1L
+        exoFailedGeneration = -1L
+        systemPlayerLoadGeneration = -1L
+        systemPlayerGeneration = -1L
+        lastFinishedGeneration = -1L
+        pendingSeekMs = null
         errorText = null
         isLoading = true
         lyric = ParsedLyric()
         _state.update {
             it.copy(
+                queue = queue.toList(),
                 song = song,
                 current = current,
+                isPlaying = false,
                 isLoading = true,
                 error = null,
                 positionMs = 0,
@@ -1028,27 +1158,47 @@ class PlayerManager(
             )
         }
 
-        currentLoadJob?.cancel()
         currentLoadJob = scope.launch {
-            val target = resolveTarget(song)
-
-            if (target == null) {
-                if (resolvingFor !== song) return@launch
+            val target = try {
+                withTimeout(60_000L) { resolveTarget(song) }
+            } catch (e: TimeoutCancellationException) {
+                if (generation != loadGeneration) return@launch
                 isLoading = false
-                errorText = "无法播放：${song.name}（版权限制或节点失效）"
-                _state.update { it.copy(isLoading = false, error = errorText) }
+                errorText = "加载失败：音源解析超时，请检查网络后重试"
+                _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
+                return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation != loadGeneration) return@launch
+                isLoading = false
+                errorText = "加载失败：${e.message ?: e.javaClass.simpleName}"
+                _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
                 return@launch
             }
 
-            if (resolvingFor !== song) return@launch
+            if (generation != loadGeneration) return@launch
+            if (target == null) {
+                isLoading = false
+                errorText = "无法播放：${song.name}（版权限制或节点失效）"
+                _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
+                return@launch
+            }
+
+            if (generation != loadGeneration) return@launch
             if (target.useSystemPlayer) {
                 releaseSystemPlayer()
-                playWithSystemPlayer(target, song)
+                systemPlayerLoadGeneration = generation
+                playWithSystemPlayer(target, song, generation)
                 return@launch
             }
 
             releaseSystemPlayer()
             try {
+                exoSourceGeneration = generation
+                exoSourceSongId = song.id.toString()
+                exoReadyGeneration = -1L
+                exoFailedGeneration = -1L
                 player.setMediaSource(buildSource(target, song))
                 player.seekTo(0)
                 player.prepare()
@@ -1073,9 +1223,10 @@ class PlayerManager(
                 loadLyric(song)
                 scope.launch { settings.addRecentPlayed(song.id) }
             } catch (e: Exception) {
+                if (generation != loadGeneration) return@launch
                 isLoading = false
                 errorText = "加载失败：${e.message}"
-                _state.update { it.copy(isLoading = false, error = errorText) }
+                _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
             }
         }
     }
@@ -1224,11 +1375,41 @@ class PlayerManager(
      * from the main thread; creating the MediaPlayer there is also what makes
      * its listeners fire on the main looper.
      */
-    private fun playWithSystemPlayer(target: MediaTarget, song: Song) {
+    private fun playWithSystemPlayer(target: MediaTarget, song: Song, loadToken: Long) {
+        if (loadToken != loadGeneration) return
         bridge.trackItem = mediaItem(target.url, song)
         bridge.releasePlayer()
+        systemPlayerGeneration = bridge.currentGeneration()
+        systemPlayerLoadGeneration = loadToken
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = scope.launch {
+            delay(SYSTEM_PREPARE_TIMEOUT_MS)
+            if (loadToken != loadGeneration || systemPlayerGeneration != bridge.currentGeneration() ||
+                systemPlayerLoadGeneration != loadToken || !usingSystemPlayer || bridge.prepared
+            ) return@launch
+            DiagnosticReport.note("system player prepare timed out for ${song.id}; retrying on ExoPlayer")
+            systemPlayerDead = true
+            releaseSystemPlayer()
+            exoSourceGeneration = loadToken
+            exoSourceSongId = song.id.toString()
+            try {
+                player.setMediaSource(buildSource(target, song))
+                player.seekTo(0)
+                player.prepare()
+                player.playWhenReady = true
+                startPlaybackService()
+                isLoading = false
+                _state.update { it.copy(isLoading = false, isPlaying = player.isPlaying, error = null) }
+            } catch (e: Exception) {
+                if (loadToken != loadGeneration) return@launch
+                isLoading = false
+                errorText = "播放失败：系统播放器准备超时，备用播放器启动失败（${e.message}）"
+                _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
+            }
+        }
         attachToSession(true)
         usingSystemPlayer = true
+        startPlaybackService()
         try {
             if (target.isLocal) {
                 bridge.setDataSource(target.url)
@@ -1238,16 +1419,22 @@ class PlayerManager(
             }
             bridge.prepareAsync()
         } catch (e: Exception) {
+            prepareTimeoutJob?.cancel()
+            prepareTimeoutJob = null
             DiagnosticReport.note("system player: ${e.javaClass.simpleName}: ${e.message}")
             releaseSystemPlayer()
             isLoading = false
             errorText = "播放出错：系统播放器无法打开音源（${e.message}）"
-            _state.update { it.copy(isLoading = false, error = errorText) }
+            _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
         }
     }
 
     /** Hands the session and the remembered position back to ExoPlayer. */
     private fun releaseSystemPlayer() {
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = null
+        systemPlayerGeneration = -1L
+        systemPlayerLoadGeneration = -1L
         if (!usingSystemPlayer) return
         usingSystemPlayer = false
         systemPlaying = false
@@ -1259,9 +1446,13 @@ class PlayerManager(
         positionMs = 0
     }
 
-    private fun onSystemPrepared(lengthMs: Long) {
+    private fun onSystemPrepared(lengthMs: Long, playerGeneration: Long) {
+        if (!usingSystemPlayer || playerGeneration != systemPlayerGeneration ||
+            !bridge.isCurrentPlayer(playerGeneration) || systemPlayerLoadGeneration != loadGeneration
+        ) return
         val song = resolvingFor ?: return
-        if (!usingSystemPlayer) return
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = null
         bridge.prepared = true
         // startPlayback() fires onIsPlayingChanged, which is what pulls the
         // foreground service up for the platform engine. Setting the flag by
@@ -1288,7 +1479,14 @@ class PlayerManager(
         }
     }
 
-    private fun onSystemError(what: Int, extra: Int) {
+    private fun onSystemError(playerGeneration: Long, what: Int, extra: Int) {
+        if (!usingSystemPlayer || playerGeneration != systemPlayerGeneration ||
+            !bridge.isCurrentPlayer(playerGeneration) || systemPlayerLoadGeneration != loadGeneration
+        ) return
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = null
+        val failedLoadGeneration = systemPlayerLoadGeneration
+        systemPlayerGeneration = -1L
         val message = "系统播放器错误 what=$what extra=$extra"
         val diagnostic = IllegalStateException(message)
         reportPath = DiagnosticReport.dump(context, message, diagnostic)?.absolutePath
@@ -1301,14 +1499,14 @@ class PlayerManager(
             systemPlayerDead = true
             DiagnosticReport.note("system player died, staying on ExoPlayer from now on")
             releaseSystemPlayer()
-            loadCurrent()
+            if (failedLoadGeneration == loadGeneration) loadCurrent()
             return
         }
 
         releaseSystemPlayer()
         isLoading = false
         errorText = "播放出错：$message${reportPath?.let { " 日志：$it" } ?: ""}"
-        _state.update { it.copy(isLoading = false, error = errorText) }
+        _state.update { it.copy(isLoading = false, isPlaying = false, error = errorText) }
     }
 
     /**
@@ -1328,7 +1526,13 @@ class PlayerManager(
 
         var trial: SongUrlData? = null
         for (level in ladder) {
-            val data = runCatching { api.songUrl(song.id, level, unblock = true) }.getOrNull()
+            val data = try {
+                api.songUrl(song.id, level, unblock = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (data == null || data.url.isNullOrBlank()) continue
             if (!data.freeTrial) return data
             if (trial == null) trial = data
@@ -1336,7 +1540,13 @@ class PlayerManager(
         // Nothing full-quality on offer. For a fee song the 解锁 mirror is the
         // only remaining source; for anything else the trial is still playable.
         if (song.isVipLocked || trial != null) {
-            val unblocked = runCatching { api.unblockedUrl(song.id, wanted) }.getOrNull()
+            val unblocked = try {
+                api.unblockedUrl(song.id, wanted)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (unblocked != null && !unblocked.url.isNullOrBlank()) {
                 AppLogger.d(TAG, "unlocked ${song.name} via mirror (${unblocked.type})")
                 return unblocked
@@ -1441,6 +1651,11 @@ class PlayerManager(
     )
 
     fun destroy() {
+        ++loadGeneration
+        currentLoadJob?.cancel()
+        prepareTimeoutJob?.cancel()
+        prepareTimeoutJob = null
+        resolvingFor = null
         scope.cancel()
         runCatching { mediaSession.release() }
         runCatching { bridge.disposePlayer() }
@@ -1474,6 +1689,9 @@ class PlayerManager(
 
         /** Enough to read the HTTP headers and the MP3 frame sync, not a whole chunk. */
         private const val PROBE_BYTES = 4096
+
+        /** Bound MediaPlayer.prepareAsync() so a silent platform hang can recover. */
+        private const val SYSTEM_PREPARE_TIMEOUT_MS = 30_000L
 
         /**
          * Bitrate ladder walked when a level comes back with no URL. Highest
