@@ -44,10 +44,10 @@ jobs:
       # --max-workers caps the parallel request burst that triggers it.
       - name: Build debug APK
         run: |
-          set -e
+          set -euo pipefail
           for attempt in 1 2 3 4; do
             echo "== assembleDebug attempt $attempt/4 =="
-            if ./gradlew assembleDebug --no-daemon --stacktrace --max-workers=4; then
+            if ./gradlew assembleDebug --no-daemon --stacktrace --max-workers=4 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"; then
               echo "Build succeeded"
               exit 0
             fi
@@ -55,6 +55,17 @@ jobs:
             sleep 20
           done
           echo "Build failed after 4 attempts"
+          if [ -f "$RUNNER_TEMP/gradle-build.log" ]; then
+            diagnostic="$(tail -n 80 "$RUNNER_TEMP/gradle-build.log")"
+            echo "### Gradle diagnostic (last 80 lines)" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' "$diagnostic" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            diagnostic="${diagnostic//'%'/'%25'}"
+            diagnostic="${diagnostic//$'\r'/'%0D'}"
+            diagnostic="${diagnostic//$'\n'/'%0A'}"
+            echo "::error title=Gradle build diagnostic::$diagnostic"
+          fi
           exit 1
 
       - name: Upload debug APK
