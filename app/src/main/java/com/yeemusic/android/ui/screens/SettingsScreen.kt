@@ -112,7 +112,10 @@ fun SettingsScreen(actions: AppActions, onBack: () -> Unit, onLogin: () -> Unit)
     var resetConfirm by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
-    var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(LocalContext.current)) }
+    // Captured in the composable body: LocalContext.current is a @Composable read
+    // and cannot be used inside the non-composable lambdas below.
+    val settingsContext = LocalContext.current
+    var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(settingsContext)) }
 
     LaunchedEffect(apiUrl) { urlDraft = apiUrl }
     LaunchedEffect(cacheLimit) { cacheDraft = cacheLimit.toString() }
@@ -121,7 +124,7 @@ fun SettingsScreen(actions: AppActions, onBack: () -> Unit, onLogin: () -> Unit)
     // so the "后台保活" row reflects the result of the system dialog the moment
     // the user comes back.
     LifecycleResumeEffect(Unit) {
-        batteryExempt = isIgnoringBatteryOptimizations(LocalContext.current)
+        batteryExempt = isIgnoringBatteryOptimizations(settingsContext)
         onPauseOrDispose { }
     }
 
