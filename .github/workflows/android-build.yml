@@ -56,6 +56,7 @@ jobs:
           done
           echo "Build failed after 4 attempts"
           if [ -f "$RUNNER_TEMP/gradle-build.log" ]; then
+            compiler_errors="$(grep -E '^(e: |.*\.kt:[0-9]+:[0-9]+: error:)' "$RUNNER_TEMP/gradle-build.log" | tail -n 20 | cut -c1-250 || true)"
             diagnostic="$(awk '
               /^FAILURE: Build failed with an exception\./ { in_failure=1; count=0; delete lines }
               in_failure {
@@ -64,6 +65,9 @@ jobs:
               }
               END { for (i=1; i<=count; i++) print lines[i] }
             ' "$RUNNER_TEMP/gradle-build.log")"
+            if [ -n "$compiler_errors" ]; then
+              diagnostic="Kotlin compiler diagnostics:\n$compiler_errors\n\n$diagnostic"
+            fi
             if [ -z "$diagnostic" ]; then
               diagnostic="$(grep -E '^(FAILURE:|\* What went wrong:|Execution failed for task|> |e: |.*error:|Caused by:)' "$RUNNER_TEMP/gradle-build.log" | tail -n 12 | cut -c1-250 || true)"
             fi
