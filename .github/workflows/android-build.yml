@@ -56,8 +56,18 @@ jobs:
           done
           echo "Build failed after 4 attempts"
           if [ -f "$RUNNER_TEMP/gradle-build.log" ]; then
-            diagnostic="$(tail -n 80 "$RUNNER_TEMP/gradle-build.log")"
-            echo "### Gradle diagnostic (last 80 lines)" >> "$GITHUB_STEP_SUMMARY"
+            diagnostic="$(awk '
+              /^FAILURE: Build failed with an exception\./ { in_failure=1; count=0; delete lines }
+              in_failure {
+                if (count < 12) lines[++count]=substr($0, 1, 250)
+                if ($0 ~ /^\* Try:/) in_failure=0
+              }
+              END { for (i=1; i<=count; i++) print lines[i] }
+            ' "$RUNNER_TEMP/gradle-build.log")"
+            if [ -z "$diagnostic" ]; then
+              diagnostic="$(grep -E '^(FAILURE:|\* What went wrong:|Execution failed for task|> |e: |.*error:|Caused by:)' "$RUNNER_TEMP/gradle-build.log" | tail -n 12 | cut -c1-250 || true)"
+            fi
+            echo "### Gradle failure summary" >> "$GITHUB_STEP_SUMMARY"
             echo '```text' >> "$GITHUB_STEP_SUMMARY"
             printf '%s\n' "$diagnostic" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
