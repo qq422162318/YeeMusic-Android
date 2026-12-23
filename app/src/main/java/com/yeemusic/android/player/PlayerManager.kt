@@ -638,6 +638,10 @@ class PlayerManager(
         }
 
         override fun onIsPlayingChanged(playing: Boolean) {
+            // ExoPlayer can deliver a queued pause callback after the platform
+            // engine has taken ownership. Do not let that stale event overwrite
+            // the bridge's actual playback state.
+            if (usingSystemPlayer) return
             _state.update { it.copy(isPlaying = playing) }
             // Playback starting is the one moment the foreground service has to
             // exist: media3 1.5 never starts it on its own, so without this call
