@@ -95,7 +95,7 @@ fun SettingsScreen(actions: AppActions, onBack: () -> Unit, onLogin: () -> Unit)
     val settings = actions.settings
 
     val apiUrl by settings.apiBaseUrl.collectAsState(initial = "")
-    val engineIsSystem by settings.useSystemPlayer.collectAsState(initial = true)
+    val engineIsSystem by settings.useSystemPlayer.collectAsState(initial = false)
     val quality by settings.quality.collectAsState(initial = "exhigh")
     val theme by settings.theme.collectAsState(initial = "system")
     val lyricScale by settings.lyricFontScale.collectAsState(initial = 100)
@@ -316,13 +316,9 @@ fun SettingsScreen(actions: AppActions, onBack: () -> Unit, onLogin: () -> Unit)
                 }
             }
             item {
-                // ExoPlayer 1.5.1 has a failure that cannot be diagnosed or worked
-                // around from the app: a RuntimeException inside
-                // ExoPlayerImplInternal.handleMessage that is neither
-                // IllegalStateException nor IllegalArgumentException surfaces as
-                // ERROR_CODE_UNSPECIFIED with the message "Unexpected runtime
-                // error", and the same track then dies every time. The platform
-                // player has no such internal loop, so it is the default here.
+                // ExoPlayer is the recommended engine on Android 14 devices such
+                // as Meizu 20. The platform player remains available as a manual
+                // fallback for devices that need it.
                 val current = if (engineIsSystem) "system" else "exoplayer"
                 val label = ENGINE_CHOICES.firstOrNull { it.id == current }?.label ?: "系统播放器"
                 Row(

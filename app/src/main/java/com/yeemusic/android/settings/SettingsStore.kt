@@ -71,24 +71,21 @@ class SettingsStore(context: Context) {
     /**
      * true = the platform [android.media.MediaPlayer], false = ExoPlayer.
      *
-     * Default is the platform player because ExoPlayer 1.5.1 has a failure class
-     * that is impossible to diagnose or work around from the app: a RuntimeException
-     * inside ExoPlayerImplInternal.handleMessage that is neither
-     * IllegalStateException nor IllegalArgumentException surfaces as
-     * ERROR_CODE_UNSPECIFIED (1000) with the message "Unexpected runtime error",
-     * and the same track then dies every time. The platform player has no such
-     * internal loop, and the CDN serves plain MP3.
+     * ExoPlayer is the default because it is the stable engine on Android 14
+     * devices such as the Meizu 20. The platform player is still available as
+     * an opt-in fallback for devices where it is explicitly needed.
      */
     val useSystemPlayer: Flow<Boolean> = dataStore.data.map {
-        it.getT(KEY_ENGINE) ?: true
+        it.getT(KEY_ENGINE) ?: false
     }
 
     suspend fun getUseSystemPlayer(): Boolean =
-        dataStore.data.first().getT(KEY_ENGINE) ?: true
+        dataStore.data.first().getT(KEY_ENGINE) ?: false
 
     suspend fun setUseSystemPlayer(enabled: Boolean) {
         dataStore.edit { it[KEY_ENGINE] = enabled }
     }
+
 
     val quality: Flow<String> = dataStore.data.map { it[KEY_QUALITY].orDefault(DEFAULT_QUALITY) }
 

@@ -36,7 +36,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,18 +52,29 @@ import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.SongRow
 import com.yeemusic.android.ui.components.currentSongId
 import com.yeemusic.android.ui.components.dotted
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 
 /** Snapshot of the library tab, cached so it renders instantly on tab switch
  *  and is only refetched once it is older than 30 minutes. */
 private data class LibraryData(
+    val userId: Long,
     val user: User?,
     val liked: List<Song>?,
     val recent: List<Song>?,
     val created: List<Playlist>?,
     val subscribed: List<Playlist>?,
 )
+
+private suspend fun <T> libraryApiCall(block: suspend () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
 
 private val libraryCache = TimedCache<LibraryData>()
 
@@ -80,61 +90,75 @@ fun LibraryScreen(
     onProfile: () -> Unit,
     onLogin: () -> Unit,
 ) {
-    val cached = libraryCache.peek()
-    var user by remember { mutableStateOf<User?>(cached?.user) }
-    var liked by remember { mutableStateOf<List<Song>?>(cached?.liked) }
-    var recent by remember { mutableStateOf<List<Song>?>(cached?.recent) }
-    var created by remember { mutableStateOf<List<Playlist>?>(cached?.created) }
-    var subscribed by remember { mutableStateOf<List<Playlist>?>(cached?.subscribed) }
-    val scope = rememberCoroutineScope()
-    val currentId = actions.currentSongId()
-    val loggedIn by actions.settings.loggedIn.collectAsState(initial = false)
-
-    fun load() {
-        scope.launch {
-            val uid = actions.settings.userId.first()
-            if (uid <= 0L) {
-                // Not logged in: render "未登录" with no network call and no
-                // cached snapshot, so a logged-out session never requests data.
-                user = null
-                liked = emptyList()
-                recent = emptyList()
-                created = emptyList()
-                subscribed = emptyList()
-                libraryCache.clear()
-                return@launch
-            }
-            user = runCatching { actions.musicApi.userDetail(uid) }.getOrNull()
-            liked = runCatching { actions.musicApi.likedSongs(uid) }.getOrDefault(emptyList())
-            recent = runCatching { actions.musicApi.recentSongs() }.getOrDefault(emptyList())
-            created = runCatching { actions.musicApi.userPlaylists(uid) }.getOrDefault(emptyList())
-            libraryCache.put(LibraryData(user, liked, recent, created, subscribed))
-            actions.refreshLiked()
+    val auth by remember(actions.settings) {
+        combine(actions.settings.loggedIn, actions.settings.userId) { loggedIn, uid ->
+            loggedIn to uid
         }
-    }
+    }.collectAsState(initial = null)
+    val userId = auth?.takeIf { it.first }?.second?.takeIf { it > 0L } ?: 0L
+    val cached = libraryCache.peek()?.takeIf { it.userId == userId && userId > 0L }
+    var user by remember(userId) { mutableStateOf(cached?.user) }
+    var liked by remember(userId) { mutableStateOf(cached?.liked) }
+    var recent by remember(userId) { mutableStateOf(cached?.recent) }
+    var created by remember(userId) { mutableStateOf(cached?.created) }
+    var subscribed by remember(userId) { mutableStateOf(cached?.subscribed) }
+    val currentId = actions.currentSongId()
 
-    // Only fetch and cache once logged in. While logged out the tab renders
-    // "未登录" immediately with no network call and no cached snapshot, so a
-    // fresh install or a logged-out session never shows a spinner or a stale
-    // library. The stale-cache branch still catches the login transition (a
-    // logged-out snapshot cached earlier must not survive a login).
-    LaunchedEffect(loggedIn) {
-        if (loggedIn) {
-            actions.refreshLiked()
-            val cached = libraryCache.peek()
-            if (cached == null || cached.user == null) {
-                libraryCache.clear()
-                load()
-            } else if (libraryCache.get() == null) {
-                load()
-            }
-        } else {
+    LaunchedEffect(auth) {
+        val (loggedIn, uid) = auth ?: return@LaunchedEffect
+        if (!loggedIn || uid <= 0L) {
             libraryCache.clear()
             user = null
             liked = emptyList()
             recent = emptyList()
             created = emptyList()
             subscribed = emptyList()
+            return@LaunchedEffect
+        }
+
+        val cachedSnapshot = libraryCache.peek()
+        val matchingCache = cachedSnapshot?.takeIf { it.userId == uid }
+        if (cachedSnapshot != null && matchingCache == null) libraryCache.clear()
+        if (matchingCache != null) {
+            user = matchingCache.user
+            liked = matchingCache.liked
+            recent = matchingCache.recent
+            created = matchingCache.created
+            subscribed = matchingCache.subscribed
+            if (libraryCache.get() != null) return@LaunchedEffect
+        } else {
+            user = null
+            liked = null
+            recent = null
+            created = null
+            subscribed = null
+        }
+
+        try {
+            val freshUser = libraryApiCall { actions.musicApi.userDetail(uid) }.getOrNull()
+            if (freshUser == null) return@LaunchedEffect
+            val freshLiked = libraryApiCall { actions.musicApi.likedSongs(uid) }
+                .getOrDefault(matchingCache?.liked.orEmpty())
+            val freshRecent = libraryApiCall { actions.musicApi.recentSongs() }
+                .getOrDefault(matchingCache?.recent.orEmpty())
+            val freshCreated = libraryApiCall { actions.musicApi.userPlaylists(uid) }
+                .getOrDefault(matchingCache?.created.orEmpty())
+
+            val currentAuth = combine(actions.settings.loggedIn, actions.settings.userId) { isLoggedIn, currentUid ->
+                isLoggedIn to currentUid
+            }.first()
+            if (!currentAuth.first || currentAuth.second != uid) return@LaunchedEffect
+
+            val fresh = LibraryData(uid, freshUser, freshLiked, freshRecent, freshCreated, matchingCache?.subscribed)
+            libraryCache.put(fresh)
+            user = fresh.user
+            liked = fresh.liked
+            recent = fresh.recent
+            created = fresh.created
+            subscribed = fresh.subscribed
+            actions.refreshLiked()
+        } catch (e: CancellationException) {
+            throw e
         }
     }
 

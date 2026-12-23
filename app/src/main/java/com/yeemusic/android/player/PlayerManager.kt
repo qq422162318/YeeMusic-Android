@@ -616,6 +616,9 @@ class PlayerManager(
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
+            // ExoPlayer is paused while the platform engine owns the session;
+            // late callbacks from that teardown must not overwrite bridge state.
+            if (usingSystemPlayer) return
             if (state == Player.STATE_READY && exoSourceGeneration == loadGeneration) {
                 exoReadyGeneration = exoSourceGeneration
                 exoFailedGeneration = -1L
@@ -661,6 +664,25 @@ class PlayerManager(
             // only keeps the UI's copy of the queue current.
             if (mediaItem == null) return
             refresh()
+        }
+    }
+
+    /**
+     * The bridge emits the same Player callbacks as ExoPlayer, but it must not
+     * share ExoPlayer's listener: Player.Listener has no source parameter, so a
+     * bridge READY event would otherwise read ExoPlayer's paused playWhenReady
+     * and immediately overwrite a platform playback start with isPlaying=false.
+     */
+    private val bridgeListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(state: Int) {
+            if (!usingSystemPlayer) return
+            _state.update { it.copy(isPlaying = bridge.isPlaying()) }
+        }
+
+        override fun onIsPlayingChanged(playing: Boolean) {
+            if (!usingSystemPlayer) return
+            _state.update { it.copy(isPlaying = playing) }
+            if (playing) startPlaybackService()
         }
     }
 
@@ -770,10 +792,9 @@ class PlayerManager(
     init {
         player.addListener(listener)
         // The bridge is handed to MediaSession in place of ExoPlayer when the
-        // platform engine takes over, and it fires the same callbacks by hand.
-        // Without this the listener only ever hears ExoPlayer, so the state the
-        // UI reads goes stale the moment the bridge starts driving playback.
-        bridge.addListener(listener)
+        // platform engine takes over, and it fires callbacks by hand. It has a
+        // separate listener because Player.Listener does not identify its source.
+        bridge.addListener(bridgeListener)
         positionTicker()
         scope.launch {
             settings.defaultVolume.collect { v ->

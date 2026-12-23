@@ -16,10 +16,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -54,13 +56,17 @@ import com.yeemusic.android.ui.AppActions
 import com.yeemusic.android.ui.cache.TimedCache
 import com.yeemusic.android.ui.components.CoverImage
 import com.yeemusic.android.ui.components.compactCount
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/** Cached profile-tab data so it renders instantly on tab switch and is only
- *  refetched once it is older than 30 minutes. */
+/** Cached profile-tab data, scoped to its account and kept for 30 minutes. */
 private data class ProfileData(
-    val user: User?,
+    val userId: Long,
+    val user: User,
     val playlists: List<Playlist>,
     val subCount: UserSubCountResp?,
     val likedCount: Long,
@@ -68,86 +74,157 @@ private data class ProfileData(
 
 private val profileCache = TimedCache<ProfileData>()
 
+private suspend fun <T> profileApiCall(block: suspend () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+private suspend fun profileIsCurrentAccount(actions: AppActions, userId: Long): Boolean =
+    combine(actions.settings.loggedIn, actions.settings.userId) { loggedIn, currentId ->
+        loggedIn && currentId == userId
+    }.first()
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     actions: AppActions,
     onPlaylist: (Long) -> Unit,
+    onLiked: () -> Unit,
     onSettings: () -> Unit,
     onLogin: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
-    val loggedIn by actions.settings.loggedIn.collectAsState(initial = false)
+    val auth by remember(actions.settings) {
+        combine(actions.settings.loggedIn, actions.settings.userId) { loggedIn, userId ->
+            loggedIn to userId
+        }
+    }.collectAsState(initial = null)
 
-    val cached = profileCache.peek()
-    var user by remember { mutableStateOf<User?>(cached?.user) }
-    var playlists by remember { mutableStateOf<List<Playlist>>(cached?.playlists ?: emptyList()) }
-    var subCount by remember { mutableStateOf<UserSubCountResp?>(cached?.subCount) }
-    var likedCount by remember { mutableLongStateOf(cached?.likedCount ?: 0L) }
-    var loading by remember { mutableStateOf(cached == null) }
+    var user by remember { mutableStateOf<User?>(null) }
+    var playlists by remember { mutableStateOf<List<Playlist>>(emptyList()) }
+    var subCount by remember { mutableStateOf<UserSubCountResp?>(null) }
+    var likedCount by remember { mutableLongStateOf(0L) }
+    var loading by remember { mutableStateOf(true) }
+    var refreshing by remember { mutableStateOf(false) }
+    var refreshGeneration by remember { mutableLongStateOf(0L) }
+    var handledRefreshGeneration by remember { mutableLongStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var createSheet by remember { mutableStateOf(false) }
     var editSheet by remember { mutableStateOf(false) }
 
-    fun load() {
-        loading = true
-        error = null
-        scope.launch {
-            val uid = actions.settings.userId.first()
-            if (uid <= 0L) {
-                // Not logged in: render "未登录" with no cached snapshot, so a
-                // logged-out session never shows a stale profile.
-                user = null
-                playlists = emptyList()
-                subCount = null
-                likedCount = 0L
-                profileCache.clear()
-                loading = false
-                return@launch
-            }
-            user = runCatching { actions.musicApi.userDetail(uid) }.getOrNull()
-            playlists = runCatching { actions.musicApi.userPlaylists(uid) }.getOrDefault(emptyList())
-            subCount = runCatching { actions.musicApi.userSubCount(uid) }.getOrNull()
-            likedCount = runCatching { actions.musicApi.likedSongIds(uid).size.toLong() }.getOrDefault(0L)
-            profileCache.put(ProfileData(user, playlists, subCount, likedCount))
-            actions.refreshLiked()
-            loading = false
-        }
+    fun show(data: ProfileData) {
+        user = data.user
+        playlists = data.playlists
+        subCount = data.subCount
+        likedCount = data.likedCount
     }
 
-    // Only fetch and cache once logged in. While logged out the tab renders
-    // "未登录" immediately with no network call and no cached snapshot, so a
-    // fresh install or a logged-out session never shows a spinner or a stale
-    // profile. The stale-cache branch still catches the login transition (a
-    // logged-out snapshot cached earlier must not survive a login).
-    LaunchedEffect(loggedIn) {
-        if (loggedIn) {
-            val cached = profileCache.peek()
-            if (cached == null || cached.user == null) {
-                profileCache.clear()
-                load()
-            } else if (profileCache.get() == null) {
-                load()
-            }
-        } else {
+    LaunchedEffect(auth, refreshGeneration) {
+        val state = auth ?: return@LaunchedEffect
+        val (loggedIn, userId) = state
+        val isManualRefresh = refreshGeneration != handledRefreshGeneration
+        if (!loggedIn || userId <= 0L) {
             profileCache.clear()
             user = null
             playlists = emptyList()
             subCount = null
             likedCount = 0L
             loading = false
+            refreshing = false
             error = null
+            handledRefreshGeneration = refreshGeneration
+            return@LaunchedEffect
+        }
+
+        val cachedSnapshot = profileCache.peek()
+        val cached = cachedSnapshot?.takeIf { it.userId == userId }
+        if (cachedSnapshot != null && cached == null) {
+            // The account changed without passing through the logout button.
+            // Drop the old snapshot before rendering or refreshing the new one.
+            profileCache.clear()
+        }
+        if (cached != null) {
+            show(cached)
+            loading = false
+            error = null
+            if (profileCache.get() != null && !isManualRefresh) {
+                handledRefreshGeneration = refreshGeneration
+                return@LaunchedEffect
+            }
+        } else {
+            user = null
+            playlists = emptyList()
+            subCount = null
+            likedCount = 0L
+            loading = true
+        }
+
+        refreshing = cached != null
+        error = null
+        try {
+            val freshUser = profileApiCall { actions.musicApi.userDetail(userId) }.getOrNull()
+            if (freshUser == null) {
+                if (profileIsCurrentAccount(actions, userId)) {
+                    error = if (cached != null) "刷新失败，保留上次资料" else "账号信息加载失败，请重试"
+                }
+                return@LaunchedEffect
+            }
+            val freshPlaylists = profileApiCall { actions.musicApi.userPlaylists(userId) }
+                .getOrDefault(cached?.playlists.orEmpty())
+            val freshSubCount = profileApiCall { actions.musicApi.userSubCount(userId) }
+                .getOrNull() ?: cached?.subCount
+            val freshLikedCount = profileApiCall { actions.musicApi.likedSongIds(userId).size.toLong() }
+                .getOrDefault(cached?.likedCount ?: 0L)
+
+            if (!profileIsCurrentAccount(actions, userId)) return@LaunchedEffect
+            val fresh = ProfileData(userId, freshUser, freshPlaylists, freshSubCount, freshLikedCount)
+            profileCache.put(fresh)
+            show(fresh)
+            actions.refreshLiked()
+        } finally {
+            if (currentCoroutineContext().isActive) {
+                loading = false
+                refreshing = false
+                handledRefreshGeneration = refreshGeneration
+            }
         }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("账号", style = MaterialTheme.typography.titleLarge) },
+                title = {
+                    Column {
+                        Text("账号", style = MaterialTheme.typography.titleLarge)
+                        if (user != null) {
+                            Text(
+                                if (refreshing) "正在同步…" else "资料与歌单",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onSettings) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "设置")
+                        Icon(Icons.Filled.Settings, contentDescription = "设置")
+                    }
+                },
+                actions = {
+                    if (user != null || auth?.first == true) {
+                        IconButton(
+                            onClick = {
+                                if (!refreshing) refreshGeneration++
+                            },
+                            enabled = !refreshing,
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新账号信息")
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -167,26 +244,47 @@ fun ProfileScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(
-                        Icons.Filled.LockOpen,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        tint = colors.outline,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(error ?: "未登录", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(16.dp))
                     Surface(
-                        onClick = onLogin,
-                        shape = RoundedCornerShape(20.dp),
-                        color = colors.primary,
+                        shape = CircleShape,
+                        color = colors.primaryContainer,
+                        modifier = Modifier.size(84.dp),
                     ) {
-                        Text(
-                            "去登录",
-                            modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
-                            color = colors.onPrimary,
-                            style = MaterialTheme.typography.titleSmall,
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Filled.LockOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(38.dp),
+                                tint = colors.onPrimaryContainer,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        if (auth?.first == true) "账号资料暂不可用" else "登录后发现你的音乐世界",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        error ?: "查看歌单、喜欢和个人资料",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    if (auth?.first == true) {
+                        TextButton(onClick = { refreshGeneration++ }) { Text("重试") }
+                    } else {
+                        Surface(
+                            onClick = onLogin,
+                            shape = RoundedCornerShape(20.dp),
+                            color = colors.primary,
+                        ) {
+                            Text(
+                                "去登录",
+                                modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
+                                color = colors.onPrimary,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                        }
                     }
                 }
             }
@@ -205,46 +303,84 @@ fun ProfileScreen(
                         ) {
                             Column(Modifier.padding(16.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CoverImage(u.avatarUrl, size = 60, shape = CircleShape, label = u.nickname, avatar = true)
+                                    CoverImage(u.avatarUrl, size = 68, shape = CircleShape, label = u.nickname, avatar = true)
                                     Spacer(Modifier.width(14.dp))
                                     Column(Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                u.nickname,
+                                                style = MaterialTheme.typography.titleLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (u.isVip) {
+                                                Spacer(Modifier.width(7.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(7.dp),
+                                                    color = colors.tertiaryContainer,
+                                                ) {
+                                                    Text(
+                                                        "VIP",
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.onTertiaryContainer,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer(Modifier.height(3.dp))
                                         Text(
-                                            u.nickname + if (u.isVip) " · VIP" else "",
-                                            style = MaterialTheme.typography.titleLarge,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Text(
-                                            "Lv.${u.level} · ${u.account.userName.ifBlank { "未绑定手机" }}",
+                                            "Lv.${u.level} · ID ${u.account.id}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = colors.onSurfaceVariant,
                                         )
-                                        if (u.signature.isNotBlank()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(u.signature, style = MaterialTheme.typography.bodyMedium)
-                                        }
+                                        Text(
+                                            u.account.userName.ifBlank { "账号已登录" },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.onSurfaceVariant,
+                                        )
                                     }
                                     IconButton(onClick = { editSheet = true }) {
                                         Icon(Icons.Filled.Edit, contentDescription = "编辑资料")
                                     }
                                 }
-                                Spacer(Modifier.height(14.dp))
-                                Row(modifier = Modifier.fillMaxWidth()) {
+                                if (u.signature.isNotBlank()) {
+                                    Spacer(Modifier.height(12.dp))
+                                    Text(
+                                        u.signature,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.height(16.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     StatBox("${u.createPlaylistCount}", "创建歌单", Modifier.weight(1f))
                                     StatBox("${u.followCount}", "关注", Modifier.weight(1f))
-                                    StatBox("${u.djCount}", "电台", Modifier.weight(1f))
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    StatBox(compactCount(u.followeds.toLong()), "粉丝", Modifier.weight(1f))
                                     StatBox(compactCount(likedCount), "喜欢", Modifier.weight(1f))
-                                    StatBox(
-                                        (subCount?.playlistCount ?: 0).toString(),
-                                        "订阅歌单",
-                                        Modifier.weight(1f),
+                                }
+                                Spacer(Modifier.height(12.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    QuickActionCard(
+                                        title = "喜欢的音乐",
+                                        subtitle = "${compactCount(likedCount)} 首",
+                                        icon = "♥",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = onLiked,
                                     )
-                                    StatBox(
-                                        (subCount?.profileCount ?: 0).toString(),
-                                        "粉丝",
-                                        Modifier.weight(1f),
+                                    QuickActionCard(
+                                        title = "设置",
+                                        subtitle = "偏好与播放",
+                                        icon = "⚙",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = onSettings,
                                     )
                                 }
                             }
@@ -315,7 +451,7 @@ fun ProfileScreen(
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                             ) {
                                 Text("设置", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
                             }
                         }
                     }
@@ -326,8 +462,9 @@ fun ProfileScreen(
                             color = colors.surfaceContainer,
                             onClick = {
                                 scope.launch {
-                                    actions.musicApi.logout()
+                                    runCatching { actions.musicApi.logout() }
                                     actions.settings.clearAuth()
+                                    profileCache.clear()
                                     actions.refreshLiked()
                                     onLogin()
                                 }
@@ -359,7 +496,7 @@ fun ProfileScreen(
                 createSheet = false
                 scope.launch {
                     runCatching { actions.musicApi.createPlaylist(name) }
-                        .onSuccess { load() }
+                        .onSuccess { refreshGeneration++ }
                 }
             },
         )
@@ -373,10 +510,38 @@ fun ProfileScreen(
                 editSheet = false
                 scope.launch {
                     runCatching { actions.musicApi.updateUser(name, signature) }
-                    load()
+                    refreshGeneration++
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun QuickActionCard(
+    title: String,
+    subtitle: String,
+    icon: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        onClick = onClick,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(icon, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
+            Spacer(Modifier.height(4.dp))
+            Text(title, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+            )
+        }
     }
 }
 

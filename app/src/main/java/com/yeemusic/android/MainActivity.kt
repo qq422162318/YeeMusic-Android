@@ -244,6 +244,7 @@ private fun YeeMusicShell(actions: AppActions) {
                     ProfileScreen(
                         actions,
                         onPlaylist = { navController.navigate(Routes.playlist(it)) },
+                        onLiked = { navController.navigate(Routes.LIBRARY) },
                         onSettings = { navController.navigate(Routes.SETTINGS) },
                         onLogin = { navController.navigate(Routes.LOGIN) },
                     )
